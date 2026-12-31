@@ -100,6 +100,15 @@ The layout shows stereo fisheye, rectified views with hand overlays, depth, a to
 - SLAM points, depth clouds, and camera poses are transformed with `calibration/T_mocapworld_slamworld`
 - Hand overlays: `joints_cam = joints_3d (MANO local) + wrist_position_camera`, then rectified with `R_rect_*`
 
+## V36.1g Guard release
+
+The validated V36.1g Gravity/VI/Fusion compatibility release is available in
+[`releases/v361g_guard_final_20261231`](./releases/v361g_guard_final_20261231/).
+It includes the complete source-side patch, focused smoke tests, verification
+evidence, optional ZJU41 scheduling helpers, and a short rendered demo clip.
+Models, raw recordings, credentials, runtime logs, and generated outputs are
+not included.
+
 ## License
 
 Viewer code is MIT. HumanPlus-1000 data is [CC BY-NC 4.0](https://huggingface.co/datasets/humanplus-ai/HumanPlus-1000).

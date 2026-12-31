@@ -1,0 +1,407 @@
+diff --git a/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py b/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
+--- a/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
++++ b/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
+@@ -110,8 +110,8 @@
+ 
+ def _rotation_between(source: np.ndarray, target: np.ndarray) -> np.ndarray:
+     """返回把 ``source`` 方向旋到 ``target`` 的最短弧旋转。"""
+-    left = np.asarray(source, dtype=np.float64)
+-    right = np.asarray(target, dtype=np.float64)
++    left = np.array(source, dtype=np.float64, copy=True)
++    right = np.array(target, dtype=np.float64, copy=True)
+     left /= np.clip(np.linalg.norm(left), 1e-12, None)
+     right /= np.clip(np.linalg.norm(right), 1e-12, None)
+     cross = np.cross(left, right)
+@@ -733,13 +733,14 @@
+             f"偏离 SMPL +Y {alignment_error_deg:.2f}°，超过 {axis_alignment_max_deg:.2f}°"
+         )
+ 
++    gravity_m_s2 = float(np.linalg.norm(calibration_acceleration))
+     attitude = _integrate_attitude(
+         formal_utc_ns,
+         formal_acceleration,
+         formal_gyroscope,
+         gyro_bias,
+         correction_rate=float(correction_rate),
+-        gravity_m_s2=float(np.linalg.norm(calibration_acceleration)),
++        gravity_m_s2=gravity_m_s2,
+         gravity_tolerance_m_s2=float(gravity_tolerance_m_s2),
+     )
+ 
+@@ -835,6 +836,7 @@
+         "attitude_filter": {
+             "method": "gyro_integration_with_gravity_complementary_correction",
+             "correction_rate_s_inv": float(correction_rate),
++            "gravity_m_s2": gravity_m_s2,
+             "gravity_tolerance_m_s2": float(gravity_tolerance_m_s2),
+             "yaw_anchor": yaw_anchor,
+         },
+diff --git a/code/fusion.py b/code/fusion.py
+--- a/code/fusion.py
++++ b/code/fusion.py
+@@ -1,3 +1,4 @@
++import copy
+ import json
+ import os
+ from pathlib import Path
+@@ -6,6 +7,12 @@
+ import torch
+ from scipy.ndimage import gaussian_filter1d
+ from scipy.spatial.transform import Rotation
++from data import data_process
++
++if Path(__file__).resolve().parent.name == 'adapter':
++    bundled = Path(__file__).resolve().parents[2] / 'v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process'
++    data_process.__path__.insert(0, str(bundled.resolve(strict=True)))
++
+ import observations_v8 as adapter
+ from data.data_process.frames_synced import load_frames_synced
+ from data.data_process import head_imu, head_imu_process, head_imu_slam_drift_align
+@@ -42,10 +49,10 @@
+     return (turn if info['accepted'] else None), info
+ 
+ 
+-def refine_mount(folder, raw):
++def refine_mount(folder, raw, *, apply=False):
+     path = folder/'head_imu_metadata.json'
+     metadata = json.loads(path.read_text())['head_imu']
+-    if metadata['imu_to_camera_source'] != 'tpose_gravity_shortest_arc':
++    if metadata.get('imu_to_camera_source') != 'tpose_gravity_shortest_arc':
+         return
+     track = adapter.load(folder/'orbslam3/slam_trajectory.pt')
+     utc = track['utc_ns'].numpy()
+@@ -79,7 +86,8 @@
+     visual = Rotation.from_matrix(rotation[:-4][pairs].transpose(0,2,1) @ rotation[4:][pairs]).as_rotvec()
+     turn, info = fit_mount_twist((angles[4:] - angles[:-4])[pairs], visual, up, blocks[:-4][pairs])
+     print('IMU mount cross-check', info, flush=True)
+-    if turn is not None:
++    info['applied'] = apply and turn is not None
++    if info['applied']:
+         revised = rect.T @ turn @ axes
+         options = dict(head_imu_process.RUN, session_dir=raw, output_dir=folder, overwrite=True,
+                        head_device_id=metadata['head_device_id'], imu_to_camera=revised)
+@@ -116,18 +124,22 @@
+     return correction, angle
+ 
+ 
+-def align_observations(folder):
++def align_observations(folder, *, apply_gravity=True, original=None):
+     drift = head_imu_slam_drift_align
+     settings = drift.RUN
+     path = folder / 'observations.pt'
+-    observations = adapter.load(path)
++    observations = adapter.load(path) if original is None else copy.deepcopy(original)
+     ticks = adapter.load(folder / 'timestamps_utc_ns_lip.pt').numpy()
++    if ticks.ndim != 1 or len(ticks) < 2 or not np.isfinite(ticks).all() or not (np.diff(ticks) > 0).all():
++        raise ValueError('Invalid LIP timestamp sequence')
+     seconds = (ticks - ticks[0]) * 1.e-9
+     imu = observations['R_head'].double().numpy()
+     slam, tracked, gap = drift.slam_head_orientation(folder, ticks, slam_method=settings['slam_method'],
+                                                      max_time_gap_ms=settings['max_time_gap_ms'])
+     covered = tracked & (observations['mask_h'].numpy() > .5)
+-    if tracked.mean() < settings['min_coverage'] or covered.sum() < 2:
++    finite = np.isfinite(imu).all(axis=(1, 2)) & np.isfinite(slam).all(axis=(1, 2))
++    covered &= finite
++    if covered.sum() < 2 or covered.mean() < settings['min_coverage']:
+         raise ValueError('Insufficient common head IMU and SLAM coverage')
+     trajectory = adapter.load(folder / 'orbslam3/slam_trajectory.pt')
+     clock = trajectory['utc_ns'].numpy()
+@@ -138,12 +150,13 @@
+     cuts = np.r_[False, (np.diff(maps) != 0) | (np.diff(ticks) > 50000000)]
+     correction, angle = gravity_correction(imu, slam, covered, cuts)
+     window = max(1, round(settings['lowpass_window_s'] * config.FPS))
+-    aligned, diagnostics = drift.estimate_drift_correction(imu, correction @ slam, covered, seconds, window=window)
++    reference = correction @ slam if apply_gravity else slam
++    aligned, diagnostics = drift.estimate_drift_correction(imu, reference, covered, seconds, window=window)
+     observations['R_head'] = torch.from_numpy(aligned.astype('f'))
+     time = torch.from_numpy(seconds.astype('f'))
+     observations['conf_h'] = temporal_so3_confidence(observations['R_head'], observations['mask_h'].float(),
+         time, jump_reference_deg=config.NOISE_JUMP_REFERENCE_DEG)
+-    for side in ('l', 'r'):
++    for side in (('l', 'r') if apply_gravity else ()):
+         key = 'R_hand_' + side
+         mask = observations['mask_' + side]
+         observed = (mask.numpy() > .5) & (angle > 15.)
+@@ -155,13 +168,39 @@
+         after = temporal_so3_confidence(wrist, mask, time, jump_reference_deg=60.)
+         observations['conf_' + side] *= torch.minimum(after / before.clamp_min(1.e-8), torch.ones_like(after))
+     torch.save(observations, path)
+-    summary = dict(schema_version=1, processor='fusion.align_observations', correction='shared_gravity_then_drift',
++    summary = dict(schema_version=1, processor='fusion.align_observations',
++        correction='shared_gravity_then_drift' if apply_gravity else 'drift_only',
+         slam_method=settings['slam_method'], lip_frames=len(ticks), slam_reference_frames=int(covered.sum()),
+         slam_coverage=float(tracked.mean()), lowpass_window_frames=window, diagnostics=diagnostics,
+-        gravity_deg_p95=float(np.percentile(angle[covered], 95)), adjusted=int((angle > 15.).sum()),
++        gravity_deg_p95=float(np.percentile(angle[covered], 95)), adjusted=int((angle > 15.).sum()) if apply_gravity else 0,
+         utc_gap_ms=dict(p50=float(np.median(gap[covered])/1.e6),p95=float(np.percentile(gap[covered],95)/1.e6)))
+     (folder/'head_imu_slam_drift_align.json').write_text(json.dumps(summary, allow_nan=False, indent=2))
+     print('gravity guard', summary['adjusted'], 'of', len(ticks), 'p95', summary['gravity_deg_p95'], flush=True)
++    return covered & (angle > 15.)
++
++
++def guarded_fusion(folder):
++    align_observations(folder, apply_gravity=True)
++    fuse_recording.main()
++    result = adapter.load(folder / 'fused_pre_ik.pt')
++    for key in ('base_local', 'fused_local'):
++        if key not in result or not torch.is_tensor(result[key]) or result[key].ndim != 4:
++            raise ValueError(f'Invalid fusion output: {key}')
++        if not torch.isfinite(result[key]).all():
++            raise ValueError(f'Non-finite fusion output: {key}')
++    if (result['base_local'].shape != result['fused_local'].shape
++            or result['base_local'].shape[0] < 1 or result['base_local'].shape[1] < 1
++            or result['base_local'].shape[-2:] != (3, 3)):
++        raise ValueError('Unexpected pelvis fusion output shape')
++    cosine = (result['base_local'][:, 0, 1] * result['fused_local'][:, 0, 1]).sum(-1).numpy()
++    tilt = np.rad2deg(np.arccos(np.clip(cosine, -1., 1.)))
++    if not np.isfinite(tilt).all():
++        raise ValueError('Non-finite pelvis deviation')
++    path = folder / 'head_imu_slam_drift_align.json'
++    report = json.loads(path.read_text())
++    report.update(initial_pelvis_max_deg=float(tilt.max()), gravity_retry=False,
++                  gravity_guard='diagnostic_only', gravity_guard_triggered=False)
++    path.write_text(json.dumps(report, allow_nan=False, indent=2))
+ 
+ 
+ def observations():
+@@ -186,8 +225,10 @@
+         return value
+ 
+     adapter.load = load
+-    adapter.make()
+-    adapter.load = original
++    try:
++        adapter.make()
++    finally:
++        adapter.load = original
+     link = np.load(adapter.P/'vidi_link.npz')
+     assert len(link['idx']) == len(original(adapter.P/'timestamps_utc_ns_lip.pt'))
+ 
+@@ -196,9 +237,8 @@
+     torch.set_num_threads(2)
+     observations()
+     head_imu_process.main()
+-    refine_mount(adapter.P, Path(os.environ['RAW_ROOT']) / os.environ['S'])
+-    align_observations(adapter.P)
+-    fuse_recording.main()
++    refine_mount(adapter.P, Path(head_imu_process.RUN['session_dir']))
++    guarded_fusion(adapter.P)
+     path = adapter.P/'fused.pt'
+     fused = adapter.load(path)
+     fused['source']['fingers'] = 'vidihand2_mano_hand_pose'
+diff --git a/hp1000-wheel-V36/v36_release/adapter/fusion.py b/hp1000-wheel-V36/v36_release/adapter/fusion.py
+--- a/hp1000-wheel-V36/v36_release/adapter/fusion.py
++++ b/hp1000-wheel-V36/v36_release/adapter/fusion.py
+@@ -1,3 +1,4 @@
++import copy
+ import json
+ import os
+ from pathlib import Path
+@@ -6,6 +7,12 @@
+ import torch
+ from scipy.ndimage import gaussian_filter1d
+ from scipy.spatial.transform import Rotation
++from data import data_process
++
++if Path(__file__).resolve().parent.name == 'adapter':
++    bundled = Path(__file__).resolve().parents[2] / 'v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process'
++    data_process.__path__.insert(0, str(bundled.resolve(strict=True)))
++
+ import observations_v8 as adapter
+ from data.data_process.frames_synced import load_frames_synced
+ from data.data_process import head_imu, head_imu_process, head_imu_slam_drift_align
+@@ -42,10 +49,10 @@
+     return (turn if info['accepted'] else None), info
+ 
+ 
+-def refine_mount(folder, raw):
++def refine_mount(folder, raw, *, apply=False):
+     path = folder/'head_imu_metadata.json'
+     metadata = json.loads(path.read_text())['head_imu']
+-    if metadata['imu_to_camera_source'] != 'tpose_gravity_shortest_arc':
++    if metadata.get('imu_to_camera_source') != 'tpose_gravity_shortest_arc':
+         return
+     track = adapter.load(folder/'orbslam3/slam_trajectory.pt')
+     utc = track['utc_ns'].numpy()
+@@ -79,7 +86,8 @@
+     visual = Rotation.from_matrix(rotation[:-4][pairs].transpose(0,2,1) @ rotation[4:][pairs]).as_rotvec()
+     turn, info = fit_mount_twist((angles[4:] - angles[:-4])[pairs], visual, up, blocks[:-4][pairs])
+     print('IMU mount cross-check', info, flush=True)
+-    if turn is not None:
++    info['applied'] = apply and turn is not None
++    if info['applied']:
+         revised = rect.T @ turn @ axes
+         options = dict(head_imu_process.RUN, session_dir=raw, output_dir=folder, overwrite=True,
+                        head_device_id=metadata['head_device_id'], imu_to_camera=revised)
+@@ -116,18 +124,22 @@
+     return correction, angle
+ 
+ 
+-def align_observations(folder):
++def align_observations(folder, *, apply_gravity=True, original=None):
+     drift = head_imu_slam_drift_align
+     settings = drift.RUN
+     path = folder / 'observations.pt'
+-    observations = adapter.load(path)
++    observations = adapter.load(path) if original is None else copy.deepcopy(original)
+     ticks = adapter.load(folder / 'timestamps_utc_ns_lip.pt').numpy()
++    if ticks.ndim != 1 or len(ticks) < 2 or not np.isfinite(ticks).all() or not (np.diff(ticks) > 0).all():
++        raise ValueError('Invalid LIP timestamp sequence')
+     seconds = (ticks - ticks[0]) * 1.e-9
+     imu = observations['R_head'].double().numpy()
+     slam, tracked, gap = drift.slam_head_orientation(folder, ticks, slam_method=settings['slam_method'],
+                                                      max_time_gap_ms=settings['max_time_gap_ms'])
+     covered = tracked & (observations['mask_h'].numpy() > .5)
+-    if tracked.mean() < settings['min_coverage'] or covered.sum() < 2:
++    finite = np.isfinite(imu).all(axis=(1, 2)) & np.isfinite(slam).all(axis=(1, 2))
++    covered &= finite
++    if covered.sum() < 2 or covered.mean() < settings['min_coverage']:
+         raise ValueError('Insufficient common head IMU and SLAM coverage')
+     trajectory = adapter.load(folder / 'orbslam3/slam_trajectory.pt')
+     clock = trajectory['utc_ns'].numpy()
+@@ -138,12 +150,13 @@
+     cuts = np.r_[False, (np.diff(maps) != 0) | (np.diff(ticks) > 50000000)]
+     correction, angle = gravity_correction(imu, slam, covered, cuts)
+     window = max(1, round(settings['lowpass_window_s'] * config.FPS))
+-    aligned, diagnostics = drift.estimate_drift_correction(imu, correction @ slam, covered, seconds, window=window)
++    reference = correction @ slam if apply_gravity else slam
++    aligned, diagnostics = drift.estimate_drift_correction(imu, reference, covered, seconds, window=window)
+     observations['R_head'] = torch.from_numpy(aligned.astype('f'))
+     time = torch.from_numpy(seconds.astype('f'))
+     observations['conf_h'] = temporal_so3_confidence(observations['R_head'], observations['mask_h'].float(),
+         time, jump_reference_deg=config.NOISE_JUMP_REFERENCE_DEG)
+-    for side in ('l', 'r'):
++    for side in (('l', 'r') if apply_gravity else ()):
+         key = 'R_hand_' + side
+         mask = observations['mask_' + side]
+         observed = (mask.numpy() > .5) & (angle > 15.)
+@@ -155,13 +168,39 @@
+         after = temporal_so3_confidence(wrist, mask, time, jump_reference_deg=60.)
+         observations['conf_' + side] *= torch.minimum(after / before.clamp_min(1.e-8), torch.ones_like(after))
+     torch.save(observations, path)
+-    summary = dict(schema_version=1, processor='fusion.align_observations', correction='shared_gravity_then_drift',
++    summary = dict(schema_version=1, processor='fusion.align_observations',
++        correction='shared_gravity_then_drift' if apply_gravity else 'drift_only',
+         slam_method=settings['slam_method'], lip_frames=len(ticks), slam_reference_frames=int(covered.sum()),
+         slam_coverage=float(tracked.mean()), lowpass_window_frames=window, diagnostics=diagnostics,
+-        gravity_deg_p95=float(np.percentile(angle[covered], 95)), adjusted=int((angle > 15.).sum()),
++        gravity_deg_p95=float(np.percentile(angle[covered], 95)), adjusted=int((angle > 15.).sum()) if apply_gravity else 0,
+         utc_gap_ms=dict(p50=float(np.median(gap[covered])/1.e6),p95=float(np.percentile(gap[covered],95)/1.e6)))
+     (folder/'head_imu_slam_drift_align.json').write_text(json.dumps(summary, allow_nan=False, indent=2))
+     print('gravity guard', summary['adjusted'], 'of', len(ticks), 'p95', summary['gravity_deg_p95'], flush=True)
++    return covered & (angle > 15.)
++
++
++def guarded_fusion(folder):
++    align_observations(folder, apply_gravity=True)
++    fuse_recording.main()
++    result = adapter.load(folder / 'fused_pre_ik.pt')
++    for key in ('base_local', 'fused_local'):
++        if key not in result or not torch.is_tensor(result[key]) or result[key].ndim != 4:
++            raise ValueError(f'Invalid fusion output: {key}')
++        if not torch.isfinite(result[key]).all():
++            raise ValueError(f'Non-finite fusion output: {key}')
++    if (result['base_local'].shape != result['fused_local'].shape
++            or result['base_local'].shape[0] < 1 or result['base_local'].shape[1] < 1
++            or result['base_local'].shape[-2:] != (3, 3)):
++        raise ValueError('Unexpected pelvis fusion output shape')
++    cosine = (result['base_local'][:, 0, 1] * result['fused_local'][:, 0, 1]).sum(-1).numpy()
++    tilt = np.rad2deg(np.arccos(np.clip(cosine, -1., 1.)))
++    if not np.isfinite(tilt).all():
++        raise ValueError('Non-finite pelvis deviation')
++    path = folder / 'head_imu_slam_drift_align.json'
++    report = json.loads(path.read_text())
++    report.update(initial_pelvis_max_deg=float(tilt.max()), gravity_retry=False,
++                  gravity_guard='diagnostic_only', gravity_guard_triggered=False)
++    path.write_text(json.dumps(report, allow_nan=False, indent=2))
+ 
+ 
+ def observations():
+@@ -186,8 +225,10 @@
+         return value
+ 
+     adapter.load = load
+-    adapter.make()
+-    adapter.load = original
++    try:
++        adapter.make()
++    finally:
++        adapter.load = original
+     link = np.load(adapter.P/'vidi_link.npz')
+     assert len(link['idx']) == len(original(adapter.P/'timestamps_utc_ns_lip.pt'))
+ 
+@@ -196,9 +237,8 @@
+     torch.set_num_threads(2)
+     observations()
+     head_imu_process.main()
+-    refine_mount(adapter.P, Path(os.environ['RAW_ROOT']) / os.environ['S'])
+-    align_observations(adapter.P)
+-    fuse_recording.main()
++    refine_mount(adapter.P, Path(head_imu_process.RUN['session_dir']))
++    guarded_fusion(adapter.P)
+     path = adapter.P/'fused.pt'
+     fused = adapter.load(path)
+     fused['source']['fingers'] = 'vidihand2_mano_hand_pose'
+diff --git a/hp1000-wheel-V36/v31_batch/scene_map.py b/hp1000-wheel-V36/v31_batch/scene_map.py
+--- a/hp1000-wheel-V36/v31_batch/scene_map.py
++++ b/hp1000-wheel-V36/v31_batch/scene_map.py
+@@ -73,7 +73,7 @@
+         world = load(orb/'slam_world_alignment.pt')['world_transform'].numpy()
+         transforms = json.loads((orb/'slam_metadata.json').read_text())['atlas_stitch'].get('map_transforms',{})
+         result = align_points(track, trajectory, world, np.loadtxt(keys,ndmin=2), np.loadtxt(points,ndmin=2), transforms)
+-    except (OSError, ValueError, KeyError, IndexError) as error:
++    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, EOFError, RuntimeError) as error:
+         return dict(status='INVALID_MAP_EXPORT', points=0, reason=str(error)[:200])
+     track.update(result)
+     frames = result['map_source_frame']
+@@ -171,6 +171,12 @@
+         raise ValueError('Inconsistent camera prefix')
+     path = processed/'release/depth_full_float32.h5'
+     clock = np.load(str(path)+'.utc.npy')
++    rows = np.asarray(track['map_source_frame']) - int(prefix[0])
++    if rows.ndim != 1 or not np.isfinite(rows).all() or np.any(rows != rows.astype(np.int64)):
++        raise ValueError('Invalid map source frame index')
++    rows = rows.astype(np.int64, copy=False)
++    if len(clock) == 0 or np.any((rows < 0) | (rows >= len(clock))):
++        raise ValueError('Map frame outside formal depth clock')
+     mask = np.load(str(path)+'.filled.npy')
+     np.testing.assert_array_equal(clock[track['video_frame_index']]-clock[0],track['formal_ns'])
+     indices = np.arange(0,len(clock),15)
+@@ -181,7 +187,7 @@
+             raise ValueError('Invalid stereo depth grid')
+         registered = register_floor(track, intrinsic, indices+prefix[0], clock[indices],
+                                     lambda index:data['depth'][indices[index]][::6,::6],
+-                                    clock[track['map_source_frame']-prefix[0]])
++                                    clock[rows])
+     with output.open('xb') as stream:
+         np.savez_compressed(stream, **registered)
+ 
+diff --git a/hp1000-wheel-V36/v36_release/wheel36.py b/hp1000-wheel-V36/v36_release/wheel36.py
+--- a/hp1000-wheel-V36/v36_release/wheel36.py
++++ b/hp1000-wheel-V36/v36_release/wheel36.py
+@@ -84,6 +84,13 @@
+     extra = batch32.batch31.fingerprint([depth, clock, mask, batch32.batch31.V29 / 'height_probe.py'],
+                                         args.profile, hand)
+     keys = [stamp, extra, args.runtime_id, upstream.digest(ROOT / 'body_worker.py'), upstream.digest(Path(__file__))]
++    for script in (ROOT.parent / 'v31_batch/scene_map.py', ROOT.parent / 'v31_batch/process.py',
++                   batch32.batch31.BUNDLE / 'v25_joint/anchor.py', ROOT / 'adapter/fusion.py'):
++        if script.is_file():
++            keys.append(upstream.digest(script))
++    for name in ('slam_keyframe_table.txt', 'slam_map_points_detail.txt'):
++        table = processed / 'orbslam3' / name
++        keys.append(upstream.digest(table) if table.is_file() else None)
+     if args.profile == 'record':
+         model, expected = selection(source, batch32.batch31.BUNDLE / 'support/model.zip')
+         if model.suffix == '.npz' and upstream.digest(model) != expected:
+diff --git a/hp1000-wheel-V36/v36_release/package.py b/hp1000-wheel-V36/v36_release/package.py
+--- a/hp1000-wheel-V36/v36_release/package.py
++++ b/hp1000-wheel-V36/v36_release/package.py
+@@ -13,7 +13,7 @@
+ def sources():
+     groups = {
+         BASE / 'v36_release': 'frontend.py body_worker.py wheel36.py setup.sh regression.py check_adaptive.py package.py README.md',
+-        BASE / 'v32_quality': 'upstream.py batch32.py worker.py height.py profile36.py',
++        BASE / 'v32_quality': 'upstream.py batch32.py worker.py height.py profile36.py model36.py',
+         BASE / 'v31_batch': 'process.py audit.py batch31.py scene_map.py',
+         BASE / 'v29_gait': 'worker.sh batch.py contact.py diagnose.py evaluate.py height_probe.py rebuild.py sensors.py',
+         BUNDLE: '''v27_motion/env.sh v27_motion/fit.py v27_motion/motion.py v27_motion/prepare.py

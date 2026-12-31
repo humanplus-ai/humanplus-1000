@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "model_asset": "SMPL_male.pkl",
+  "height_measurement": "max(v_template_shaped[:,1]) - min(v_template_shaped[:,1]) in meters; T-pose, unscaled",
+  "profiles": {
+    "neutral_male": {
+      "description": "The male model's zero-beta template shape.",
+      "target_height_m": 1.79112336,
+      "measured_height_m": 1.79112336,
+      "betas": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "male_171": {
+      "description": "Iterative least-norm beta adjustment from neutral male to about 1.71 m template height.",
+      "target_height_m": 1.71,
+      "measured_height_m": 1.71,
+      "betas": [
+        1.0113605098483334,
+        -0.11550361321893252,
+        -0.16595320804544758,
+        0.018212343333434182,
+        0.032939653901727685,
+        -0.01947446242179175,
+        -0.012744890618908532,
+        -0.037359289956814284,
+        0.024112352689036907,
+        -0.021790112823829304
+      ]
+    },
+    "male_174": {
+      "description": "Iterative least-norm beta adjustment from neutral male to about 1.74 m template height.",
+      "target_height_m": 1.74,
+      "measured_height_m": 1.74,
+      "betas": [
+        0.6373056588168877,
+        -0.07278409012513164,
+        -0.10457496564716882,
+        0.011476485468132486,
+        0.020756780389538307,
+        -0.012271894246219614,
+        -0.008031149743539918,
+        -0.023541898930470425,
+        0.015194242939897594,
+        -0.013730978588093445
+      ]
+    },
+    "female_163": {
+      "description": "Iterative least-norm beta adjustment from neutral female to about 1.63 m template height.",
+      "model_asset": "SMPL_female.pkl",
+      "target_height_m": 1.63,
+      "measured_height_m": 1.63,
+      "betas": [
+        -0.38140326681264713,
+        -0.05511853324833717,
+        -0.06613115388033264,
+        -0.006125738614861977,
+        -0.01818452966227404,
+        0.0007547297614886151,
+        -0.004030273644288721,
+        -0.01526694456693343,
+        -0.002275483744833971,
+        -0.0002228809144254683
+      ]
+    },
+    "participant_42_180cm": {
+      "gender": "male",
+      "model_asset": "SMPL_male.pkl",
+      "betas": [
+        -0.10970881581306458,
+        0.01252633798867464,
+        0.01800348237156868,
+        -0.001976316561922431,
+        -0.00357236759737134,
+        0.0021150445099920034,
+        0.00138245546258986,
+        0.004053824115544558,
+        -0.002613964956253767,
+        0.0023638627026230097
+      ],
+      "template_height_m": 1.7999999523162842,
+      "description": "Existing confirmed participant_42 height-constrained profile; not a full body scan",
+      "measured_height_m": 1.7999999523162842
+    }
+  }
+}
