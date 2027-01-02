@@ -21,6 +21,8 @@ def run(number, folder, model, adapters):
     jobs = [job for job in read(PILOT / 'cohort.json')['all'] if job['number'] == number]
     job, = jobs
     raw, _, _, setup, shape = bind(job, None, True)
+    if job.get('review') == 'unsupported_board':
+        job['resolved_review'] = job.pop('review')
     if not setup or shape['model_asset'] != ASSETS[job['gender']]:
         raise ValueError('Need confirmed board placement and matching SMPL model')
     if job['gender'] == 'female':
@@ -121,7 +123,9 @@ def run(number, folder, model, adapters):
             if depth is not None:
                 depth.result()
             stage('fusion')
-        stats = dict(number=number, session=raw.name, wall_s=time.monotonic()-started, setup=setup)
+        binding = read(folder / 'board_binding.json')
+        stats = dict(number=number, session=raw.name, wall_s=time.monotonic()-started, setup=setup,
+                     board_binding=binding)
         pending = folder / 'ready.pending'
         pending.write_text(json.dumps(stats))
         pending.rename(folder / 'ready.json')

@@ -29,6 +29,10 @@ def digest(path):
 
 
 def runtime():
+    if os.getenv('HP_BOARD_BINDING'):
+        os.environ.pop('EGOGARMENT_BOARD_SETUP', None)
+        from data.data_process import config
+        config._assign_board_numbers(json.loads(os.environ['HP_BOARD_BINDING'])['profile'])
     import data.data_process as data
     import slam_pipeline.orb_slam3_pipeline as orb
     import cv2
@@ -62,6 +66,8 @@ def select(raw, target):
         raise FileExistsError('Selection requires a fresh workspace')
     selection.select_session(raw, target, board, parameter, rejected_input=rejection)
     document = read(path)
+    if os.getenv('HP_BOARD_BINDING'):
+        document.setdefault('board', {}).update(json.loads(os.environ['HP_BOARD_BINDING'])['profile'])
     chosen = document['selection']
     left = physical_left_half(document)
     median = chosen['full']['disparity_p50_px']
@@ -78,6 +84,8 @@ def select(raw, target):
                    geometry=stereo_geometry_signature(document), calibration_sha256=digest(path),
                    selection_sha256=digest(target / 'stereo_selection.json'),
                    settings_sha256=digest(target / 'orbslam3/6.yaml'), independent_split=chosen['independent_split'])
+    if os.getenv('HP_BOARD_BINDING'):
+        receipt['board_binding'] = json.loads(os.environ['HP_BOARD_BINDING'])
     write(target / 'geometry.json', receipt)
     print('GEOMETRY', receipt, flush=True)
     return receipt
@@ -87,7 +95,8 @@ def verify(raw, target):
     receipt = read(target / 'geometry.json')
     selection = read(target / 'stereo_selection.json')
     document = read(target / 'stereo_calibration.json')
-    if (receipt['revision'] != REVISION or receipt['session'] != raw.name
+    if (receipt.get('board_binding') != json.loads(os.environ.get('HP_BOARD_BINDING') or 'null')
+            or receipt['revision'] != REVISION or receipt['session'] != raw.name
             or selection['session'] != raw.name or selection['winner'] != receipt['winner']
             or document['slam']['left_half'] != receipt['left'] or document['selection']['winner'] != receipt['winner']
             or receipt['selection_sha256'] != digest(target / 'stereo_selection.json')
@@ -120,49 +129,72 @@ def calibrate(raw, target):
 
 def recoverable(error):
     if isinstance(error, RuntimeError):
-        return str(error).startswith(('Native VI has disconnected final maps ',
+        return str(error).startswith(('Native VI has no usable final poses',
                                       'Native VI did not finish IMU initialization and BA2;'))
     return isinstance(error, ValueError) and str(error).startswith((
         'Independent VI rotation/time validation failed:', 'Insufficient multi-axis rotation excitation:',
-        'Insufficient calibration IMU or gap exceeds 10 ms', 'IMU gap exceeds 10 ms in the tracked camera interval',
+        'Insufficient calibration IMU', 'Insufficient measured IMU intervals',
         'IMU does not cover the camera sequence', 'IMU needs a sample before the first camera frame',
         'IMU frequency differs from the ', 'Insufficient new IMU samples for frame preintegration'))
 
 
-def attempt(raw, target, inertial):
+def precheck_imu(raw, target, clock, prefix, ticks):
+    import numpy as np
+    from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import missing_intervals
+
+    if not 1 < prefix < len(clock) or not np.all(np.diff(clock) > 0) or not np.all(np.diff(ticks) > 0):
+        raise ValueError('Invalid calibration camera timeline')
+    intervals = np.diff(ticks)
+    prefix_samples = ticks[(ticks >= clock[0]) & (ticks <= clock[prefix-1])]
+    gaps = missing_intervals(intervals)
+    interior = gaps[(ticks[gaps] >= clock[0] + 150_000_000) &
+                    (ticks[gaps+1] <= clock[-2] - 150_000_000)]
+    reason = None
+    if len(prefix_samples) < 31:
+        reason = 'Insufficient calibration IMU: fewer than 31 measured samples'
+    report = dict(session=raw.name, policy='vi_only', prefix_samples=len(prefix_samples),
+                  gap_count=len(gaps), interior_gaps=len(interior), reason=reason,
+                  gaps_over_100ms=int(np.count_nonzero(intervals > 100_000_000)),
+                  repair_policy='linear_between_measured_endpoints',
+                  gaps=[dict(start_ns=int(ticks[index]), stop_ns=int(ticks[index+1]),
+                             gap_ms=float(intervals[index])/1e6) for index in gaps])
+    write(target / 'vi_precheck.json', report)
+    if len(gaps):
+        print('IMU_GAPS', raw.name, len(gaps), 'max_ms', float(intervals.max()) / 1e6, flush=True)
+    if reason:
+        write(target / 'vi_exclusion.json', dict(session=raw.name, reason=reason))
+        raise ValueError(reason)
+
+
+def attempt(raw, target):
     engine = runtime()
     import torch
     from data.data_process.frames_synced import load_frames_synced
-    from slam_pipeline.orb_slam3_pipeline import slam_stereo, vi_board_calibration
+    from slam_pipeline.orb_slam3_pipeline import slam_stereo, vi_board_calibration, vi_imu_stream
 
     torch.set_num_threads(2)
-    if not all(Path(module.__file__).is_relative_to(V15) for module in (slam_stereo, vi_board_calibration)):
+    if not all(Path(module.__file__).is_relative_to(V15) for module in (slam_stereo, vi_board_calibration, vi_imu_stream)):
         raise RuntimeError('Unexpected SLAM frontend')
     slam_stereo._WORKSPACE = engine
     orb = target / 'orbslam3'
     geometry = verify(raw, target)
-    sensor = 'imu_stereo' if inertial else 'stereo'
+    sensor = 'imu_stereo'
     os.environ['EGOGARMENT_ORB_SENSOR'] = sensor
     os.environ.pop('EGOGARMENT_ORB_VI_PROFILE', None)
     os.environ['EGOGARMENT_ORB_VI_TRANSLATION'] = 'midpoint'
-    profile = orb / 'slam_vi_profile.json' if inertial else None
-    if not inertial:
-        settings = Path(read(target / 'stereo_calibration.json')['slam']['settings_path'])
-        if digest(settings) != geometry['settings_sha256']:
-            raise ValueError('Visual fallback settings mismatch')
+    profile = orb / 'slam_vi_profile.json'
     try:
-        if inertial:
-            exclusion = target / 'vi_exclusion.json'
-            if exclusion.exists():
-                if read(exclusion) != dict(session=raw.name, reason='prefix_gap_or_insufficient_samples'):
-                    raise ValueError('Invalid IMU precheck receipt')
-                raise ValueError('Insufficient calibration IMU or gap exceeds 10 ms')
-            calibrate(raw, target)
+        if (target / 'vi_exclusion.json').exists():
+            exclusion = read(target / 'vi_exclusion.json')
+            if exclusion.get('session') != raw.name:
+                raise ValueError('Invalid IMU precheck receipt')
+            raise ValueError(exclusion['reason'])
+        calibrate(raw, target)
         slam_stereo.run_slam_track_segment(raw, target, settings_id=6, max_frames=0, frame_stride=1,
             show_viewer=False, progress_every=200, include_calibration_prefix=True, checkpoint_every=600,
             sensor=sensor, vi_profile_path=profile, vi_translation='midpoint')
     except (ValueError, RuntimeError) as error:
-        if not inertial or not (isinstance(error, vi_board_calibration.InsufficientVIObservations) or recoverable(error)):
+        if not (isinstance(error, vi_board_calibration.InsufficientVIObservations) or recoverable(error)):
             raise
         write(orb / 'rejection.json', dict(session=raw.name, reason=str(error), error=type(error).__name__))
         print('VI_REJECTED', error, flush=True)
@@ -170,7 +202,7 @@ def attempt(raw, target, inertial):
     meta = read(orb / 'slam_metadata.json')
     track = torch.load(orb / 'slam_trajectory.pt', map_location='cpu', weights_only=False)
     rows, prefix = load_frames_synced(raw, apply_pipeline_window=False)
-    excluded = meta['vi']['input_audit']['excluded_tail_frames'] if inertial else 0
+    excluded = meta['vi']['input_audit']['excluded_tail_frames']
     utc = torch.tensor([int(row['utc_ns']) for row in rows], dtype=torch.int64)
     if (excluded not in (0, 1) or not 0 < prefix < len(rows) - excluded or not torch.all(utc.diff() > 0)
             or prefix != meta['calibration_prefix_frames'] or meta['frames']['written'] != len(rows) - excluded
@@ -181,40 +213,36 @@ def attempt(raw, target, inertial):
             or track['pose_source'] != 'shutdown_reference_keyframes'
             or meta['frames']['written'] != meta['frames']['requested']):
         raise ValueError('Unexpected final SLAM export')
-    if inertial:
-        maps = track['map_id']
-        if (not meta['vi']['rotation_time_checked'] or track['atlas_stitch']['policy'] != 'native_final_single_map'
-                or not track['native_diagnostics'][-1, 1:4].bool().all() or len(torch.unique(maps[maps >= 0])) != 1):
-            raise ValueError('Inconsistent final VI diagnostics')
+    from native import validate_native
+    validate_native(track, meta)
     return 0
 
 
 def track(raw, target):
     geometry = verify(raw, target)
     orb = target / 'orbslam3'
-    rejected = target / 'rejected_vi'
-    if rejected.exists() or any(entry.name != '6.yaml' for entry in orb.iterdir()):
+    if (target / 'rejected_vi').exists() or any(entry.name != '6.yaml' for entry in orb.iterdir()):
         raise FileExistsError('Expected fresh tracking directory')
-    attempts = []
-    for mode in ('vi', 'visual'):
-        start = time.monotonic()
-        result = subprocess.run([sys.executable, '-Bu', str(Path(__file__).resolve()), mode])
-        attempts.append(dict(mode=mode, seconds=time.monotonic()-start, code=result.returncode))
-        if mode == 'vi' and result.returncode == 42:
+    start = time.monotonic()
+    result = subprocess.run([sys.executable, '-Bu', str(Path(__file__).resolve()), 'vi'])
+    attempt_info = dict(mode='vi', seconds=time.monotonic()-start, code=result.returncode)
+    if result.returncode:
+        reason = f'VI worker exited {result.returncode}'
+        if result.returncode == 42:
             rejection = read(orb / 'rejection.json')
             if rejection['session'] != raw.name or not rejection['reason']:
                 raise ValueError('Invalid VI rejection')
-            attempts[-1]['reason'] = rejection['reason']
-            orb.rename(rejected)
-            orb.mkdir()
-            shutil.copyfile(rejected / '6.yaml', orb / '6.yaml')
-            continue
+            reason = rejection['reason']
+        write(orb / 'vi_failure.json', dict(session=raw.name, policy='vi_only', reason=reason, **attempt_info))
+        if result.returncode == 42:
+            raise RuntimeError(f'VI rejected: {reason}')
         result.check_returncode()
-        break
     verify(raw, target)
     meta = read(orb / 'slam_metadata.json')
-    warnings = (meta.get('vi') or {}).get('validation_warnings', [])
-    route = dict(method='warning_vi' if warnings else mode, sensor=meta['sensor'], attempts=attempts,
+    if meta['sensor'] != 'ORB_SLAM3 IMU_STEREO' or (meta.get('vi') or {}).get('rotation_time_checked') is not True:
+        raise ValueError('Expected validated stereo VI')
+    warnings = meta['vi'].get('validation_warnings', [])
+    route = dict(method='warning_vi' if warnings else 'vi', policy='vi_only', sensor=meta['sensor'], attempts=[attempt_info],
                  excluded_tail_frames=meta['frames']['formal_segment'] - meta['frames']['written'],
                  tracked=meta['frames']['tracked'], written=meta['frames']['written'],
                  warnings=warnings, geometry=geometry, prefetch_depth=8)
@@ -230,7 +258,7 @@ if __name__ == '__main__':
         select(capture, destination)
     elif sys.argv[1] == 'track':
         track(capture, destination)
-    elif sys.argv[1] in ('vi', 'visual'):
-        sys.exit(attempt(capture, destination, sys.argv[1] == 'vi'))
+    elif sys.argv[1] == 'vi':
+        sys.exit(attempt(capture, destination))
     else:
         raise ValueError('Unknown adaptive stage')

@@ -102,10 +102,14 @@ The layout shows stereo fisheye, rectified views with hand overlays, depth, a to
 
 ## V36.1g Guard release
 
-The validated V36.1g Gravity/VI/Fusion compatibility release is available in
+The V36.1g Gravity/VI/Fusion compatibility source is available in
 [`releases/v361g_guard_final_20261231`](./releases/v361g_guard_final_20261231/).
-It includes the complete source-side patch, focused smoke tests, verification
-evidence, optional ZJU41 scheduling helpers, and a short rendered demo clip.
+It uses native stereo + IMU only, reports interpolated IMU gaps, preserves
+disconnected maps as separate segments and uses one shared-gravity fusion pass.
+The bundled historical metrics are for
+a different, conditional-retry experiment, not validation of this release.
+It includes a World baseline patch, focused tests, optional ZJU41 scheduling
+helpers, and a short rendered demo clip.
 Models, raw recordings, credentials, runtime logs, and generated outputs are
 not included.
 

@@ -15,6 +15,8 @@ import tarfile
 ROOT = Path(__file__).resolve().parent
 CODE = ROOT / 'code'
 V36 = ROOT / 'hp1000-wheel-V36/v36_release'
+sys.path.insert(0, str(CODE))
+from session_parameters import BoardReview, resolve_board, restore_shape
 
 
 def read(path):
@@ -65,8 +67,9 @@ def prepare(job, folder, root):
             with archive.extractfile(member) as source, target.open('xb') as output:
                 shutil.copyfileobj(source, output, 1 << 20)
     (raw / 'stereo.mkv').symlink_to((folder / 'stereo.mkv').resolve(strict=True))
-    if not (raw / 'Parameter/smpl_body_shape.json').is_file():
-        raise ValueError('Missing recording-specific shape under raw/Parameter')
+    resolve_board(raw, job, read(raw / 'Parameter/calibration_board.json'),
+                  read(raw / 'Parameter/stereo_calibration.json'))
+    restore_shape(raw, job)
 
 
 def execute(job, folder, work, args):
@@ -82,6 +85,7 @@ def execute(job, folder, work, args):
     if job['gender'] == 'female':
         env.update(HP_FEMALE_MODEL=str(args.female_model), HP_FEMALE_SHA256=args.female_sha256)
     env.pop('EGOGARMENT_BOARD_SETUP', None)
+    env.pop('HP_BOARD_BINDING', None)
     env.pop('EGOGARMENT_BOARD', None)
     env.pop('EGOGARMENT_ORB_VI_TRANSLATION', None)
     fresh = work / 'fresh'
@@ -106,7 +110,7 @@ def execute(job, folder, work, args):
 
 def process(job, args):
     record = job['record']
-    if 'review' in job:
+    if job.get('review') not in (None, 'unsupported_board'):
         return dict(record=record, status='REVIEW', reason=job['review'])
     try:
         folder = args.inputs / record
@@ -123,6 +127,8 @@ def process(job, args):
             result = dict(record=record, status=status)
             (work / 'completed.json').write_text(json.dumps(result))
             return result
+    except BoardReview as error:
+        return dict(record=record, status='REVIEW', reason=str(error))
     except Exception as error:
         return dict(record=record, status='BLOCKED', reason=f'{type(error).__name__}: {error}')
 

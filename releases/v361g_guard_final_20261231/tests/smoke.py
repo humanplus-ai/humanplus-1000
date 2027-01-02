@@ -1,12 +1,44 @@
 import ast
+import hashlib
 import sys
 from pathlib import Path
 
 import numpy as np
 
 
-root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd()
+root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 body = root / 'hp1000-wheel-V36'
+
+
+def verify_manifest(manifest, count):
+    entries = set()
+    for line in manifest.read_text(encoding='utf-8').splitlines():
+        expected, name = line.split('  ', 1)
+        path = (manifest.parent / name).resolve()
+        if manifest.parent.resolve() not in path.parents or path in entries:
+            raise ValueError(f'Invalid or duplicate entry: {name}')
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f'Checksum mismatch: {name}')
+        entries.add(path)
+    if len(entries) != count:
+        raise ValueError(f'Expected {count} entries in {manifest}, got {len(entries)}')
+    return entries
+
+
+inner = verify_manifest(body / 'SHA256SUMS', 89)
+outer = verify_manifest(root / 'adapted.sha256', 124)
+if not inner.union({(body / 'SHA256SUMS').resolve()}) <= outer:
+    raise ValueError('Outer manifest does not cover inner payload and manifest')
+print('PASS World payload checksums: inner 89, outer 124')
+for name in ('adaptive.py', 'native.py', 'nas_front.py', 'session_parameters.py', 'env.sh',
+             'v27_nas_front.py', 'visual.py', 'v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py',
+             'v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py',
+             'v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py', 'v15/data/data_process/camera_calibration.py'):
+    if (root / 'code' / name).read_bytes() != (body / 'v36_release/adapter' / name).read_bytes():
+        raise ValueError('Adapter mismatch: ' + name)
+print('PASS session and VI adapter mirrors')
+
+
 imu_path = body / 'v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py'
 fusion_path = body / 'v36_release/adapter/fusion.py'
 code_fusion_path = root / 'code/fusion.py'

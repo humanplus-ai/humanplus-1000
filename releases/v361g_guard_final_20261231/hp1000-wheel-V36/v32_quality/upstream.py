@@ -8,6 +8,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -17,6 +18,9 @@ BASE = ROOT.parent
 V24 = Path('/data/jiajun/runs/humanplus-wheel_20261224/hp1000-wheel/v24_raw5')
 RAW = BASE / 'recovery/raw5/raw'
 ADAPTER = BASE / 'v36_release/adapter'
+sys.path.insert(0, str(ADAPTER))
+from session_parameters import legacy_binding
+sys.path.pop(0)
 STEPS = {
     'imu': ['rot.pt', 'timestamps_utc_ns.pt', 'imu_metadata.json'],
     'lip': ['pose_base_lip.pt', 'timestamps_utc_ns_lip.pt'],
@@ -79,27 +83,19 @@ def preflight(raw, args):
     for name in required:
         if not (raw / name).is_file() or not (raw / name).stat().st_size:
             raise FileNotFoundError(name)
-    board = json.loads((raw / required[-1]).read_text())['board']
+    board = json.loads((raw / required[-1]).read_text())
     spec = json.loads((raw / required[-2]).read_text())
-    dimensions = ('inner_cols', 'inner_rows', 'square_size_m')
-    geometry = tuple(board[key] for key in dimensions)
-    layout = {(11, 8, .05): 'small', (7, 5, .103): 'big'}.get(geometry)
-    if not layout:
-        raise ValueError('Unknown calibration board geometry')
     stereo = raw / 'Parameter/stereo_calibration.json'
-    reference = json.loads(stereo.read_text()).get('board', {}) if stereo.exists() else {}
-    if any(key in reference and reference[key] != board[key] for key in dimensions):
-        raise ValueError('Conflicting calibration board geometries')
-    if layout == 'small' and any(entry.get('heel_midpoint_board_center_distance_m', .6) != .6
-                                 or entry.get('placement', 'floor') != 'floor' for entry in (board, reference)):
-        raise ValueError('Legacy RAW supports only a 60 cm floor setup for the small board')
+    binding = legacy_binding(raw, spec, board, json.loads(stereo.read_text()) if stereo.exists() else {})
     sources = sorted(path for path in raw.rglob('*') if path.is_file() and path.suffix in ('.json', '.csv', '.mkv', '.npz', '.jsonl'))
     identity = [(str(path.resolve()), path.stat().st_size, path.stat().st_mtime_ns) for path in sources]
     scripts = [Path(__file__), args.v24 / 'env.sh', args.v24 / 'step.sh', *sorted(args.v24.glob('*.py'))]
     scripts.extend([ADAPTER / 'adaptive.py', ADAPTER / 'native.py', *sorted((ADAPTER / 'v15').rglob('*.py')),
                     *sorted((ADAPTER / 'scripts').glob('*.py'))])
-    stamp = hashlib.sha256(json.dumps([identity, [digest(path) for path in scripts], str(args.v24), args.profile]).encode()).hexdigest()
-    return stamp, dict(BOARD=layout, DEVICE=spec['device_label'].lower())
+    scripts.append(ADAPTER / 'session_parameters.py')
+    stamp = hashlib.sha256(json.dumps([identity, [digest(path) for path in scripts], str(args.v24), args.profile, binding]).encode()).hexdigest()
+    return stamp, dict(BOARD=binding['profile']['size'], DEVICE=spec['device_label'].lower(),
+                       HP_BOARD_BINDING=json.dumps(binding), HP_BOARD_RUNNER=str(ADAPTER / 'session_parameters.py'))
 
 
 def invoke(stage, work, env, args):
@@ -111,6 +107,9 @@ export EGOGARMENT_SESSIONS_ROOT="$INPUT_RAW" RAW_ROOT="$INPUT_RAW" EGOGARMENT_SM
 '''
     if stage in ('stereo', 'vi'):
         commands = 'exec "$PY" -Bu "$ADAPTIVE" ' + ('select' if stage == 'stereo' else 'track')
+    elif stage == 'mount':
+        commands = '''strict="$ENGINE/scripts/smpl_strict/one.py"
+"$PY" -Bu "$HP_BOARD_RUNNER" "$strict" 7 && exec "$PY" -Bu "$HP_BOARD_RUNNER" "$strict" 8'''
     variables = dict(os.environ, **env, V24=str(args.v24), ADAPTIVE=str(ADAPTER / 'adaptive.py'), INPUT_RAW=str(args.raw), PROFILE=args.profile,
                      BATCH=os.path.relpath(work, args.v24), STEP=stage, CUDA_VISIBLE_DEVICES=args.device)
     return launch(['bash', '-c', setup + commands], variables, work / (stage + '.log'), args.timeout,

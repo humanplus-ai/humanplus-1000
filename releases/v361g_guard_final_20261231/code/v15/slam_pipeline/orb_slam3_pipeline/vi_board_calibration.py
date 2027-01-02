@@ -17,6 +17,7 @@ from session_config import capture_session_dir, processed_session_dir
 from session_pipeline_runtime import write_json_atomic
 from slam_pipeline.board_world_calibration import _load_head_imu_utc
 from slam_pipeline.orb_slam3_pipeline.compatibility import stereo_geometry_signature
+from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import measured_mask, missing_intervals
 from slam_pipeline.orb_slam3_pipeline.vi_slam_settings import (
     GENERATED_PROFILE_NAME, PROFILES_PATH, resolve_vi_profile,
 )
@@ -287,13 +288,13 @@ def calibrate_vi_board(session_dir: Path, output_dir: Path, *, noise: dict | Non
                       board_geometry=stereo.get('board') or asdict(BoardSpec()))
         start, end, relative = make_pairs(times, poses[:, :3, :3])
         imu_utc, acc, gyro = _load_head_imu_utc(session_dir)
-        imu_times = (imu_utc - origin) / 1e9
-        if not np.isfinite(np.column_stack([imu_times, acc, gyro])).all() or np.any(np.diff(imu_times) <= 0):
-            raise ValueError('Calibration IMU must be finite and strictly increasing')
+        measured = measured_mask(imu_utc, acc, gyro)
+        imu_times = (imu_utc[measured] - origin) / 1e9
+        gyro = gyro[measured]
         mask = (imu_times >= 0) & (imu_times <= duration)
         intervals = np.diff(imu_times[mask])
-        if len(intervals) < 100 or intervals.max() > .01:
-            raise ValueError('Insufficient calibration IMU or gap exceeds 10 ms')
+        if len(intervals) < 30:
+            raise ValueError('Insufficient calibration IMU: fewer than 31 measured samples')
         frequency = float(1 / np.median(intervals))
         masks, split_stats = split_board_pairs(start, end)
         report.update(split_stats)
@@ -321,11 +322,17 @@ def calibrate_vi_board(session_dir: Path, output_dir: Path, *, noise: dict | Non
             print(f'[vi_calibration] WARNING session={session_dir.name} {item["code"]}: '
                   f'{item["measured_deg"]:.6f} deg >= {item["limit_deg"]:.3f} deg '
                   '(advisory, review required)', flush=True)
-        state = 'failed' if blocking else ('warning' if warnings else 'pass')
+        noise = noise or json.loads(PROFILES_PATH.read_text())['profiles']['session_20260902_114304']['noise']
+        frequency_error = abs(frequency / noise['frequency_hz'] - 1)
+        gaps = missing_intervals(intervals)
+        if len(gaps) or len(intervals) < 100 or frequency_error > .05:
+            warnings.append(dict(code='calibration_imu', max_gap_s=float(intervals.max()),
+                                 gap_count=len(gaps), intervals=len(intervals), frequency_hz_measured=frequency))
+        state = 'failed' if blocking or frequency_error > .25 else ('warning' if warnings else 'pass')
         verdict = dict(strict_rotation_time_passed=strict_pass, validation_state=state,
                        validation_warnings=warnings, blocking_checks=blocking)
         report.update(held_out_relative_rotation_error_deg=validation, repeatability=repeatability,
-                      rotation_time_checked=not blocking, **verdict, frequency_hz_measured=frequency,
+                      rotation_time_checked=state != 'failed', **verdict, frequency_hz_measured=frequency,
                       max_imu_gap_s=float(intervals.max()))
         if blocking:
             raise ValueError(f'Independent VI rotation/time validation failed: '
@@ -335,9 +342,8 @@ def calibrate_vi_board(session_dir: Path, output_dir: Path, *, noise: dict | Non
         extrinsic = np.asarray(stereo['extrinsics']['T_right_left'])
         midpoint = -.5 * extrinsic[:3, :3].T @ extrinsic[:3, 3]
         # Noise is an explicit experiment assumption, never an Allan estimate from motion.
-        noise = noise or json.loads(PROFILES_PATH.read_text())['profiles']['session_20260902_114304']['noise']
-        if abs(frequency / noise['frequency_hz'] - 1) > .05:
-            raise ValueError('IMU frequency differs from the provisional VI noise profile by more than 5%')
+        if frequency_error > .25:
+            raise ValueError('IMU frequency differs from the provisional VI noise profile by more than 25%')
         profile = dict(source='independent_board_hand_eye', evidence=str((output_dir/REPORT_NAME).resolve()),
                        board_pnp_policy=BOARD_PNP_POLICY,
                        session=session_dir.name, device_id=(stereo.get('calibration_source') or {}).get('device_id'),

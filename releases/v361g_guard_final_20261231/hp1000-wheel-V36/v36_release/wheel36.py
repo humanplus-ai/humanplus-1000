@@ -33,6 +33,35 @@ def preflight(args):
                 raise FileNotFoundError(args.v24 / name)
 
 
+def require_vi(slam, route):
+    vi = slam.get('vi') or {}
+    warnings = vi.get('validation_warnings', [])
+    attempts = route.get('attempts') or []
+    audit = vi.get('input_audit') or {}
+    atlas = slam.get('atlas_stitch') or {}
+    groups = vi.get('final_map_ids') or []
+    segmented = (atlas.get('policy') == 'native_final_segmented' and len(set(groups)) > 1
+                 and atlas.get('global_registration') is False
+                 and any(item.get('code') == 'disconnected_native_maps' and item.get('global_registration') is False
+                         and item.get('resets') == atlas.get('n_resets') for item in warnings))
+    single = atlas.get('policy') == 'native_final_single_map' and len(groups) == 1
+    if (audit.get('interpolated_samples') or audit.get('excluded_tail_frames')
+            or audit.get('duplicate_samples_removed') or audit.get('frequency_warning')):
+        if not any(item.get('code') == 'imu_review' and all(item.get(key) == audit.get(key) for key in
+                   ('interpolated_samples', 'max_gap_s', 'gap_count', 'gaps_over_100ms', 'excluded_tail_frames',
+                    'duplicate_samples_removed', 'frequency_warning', 'frequency_hz_measured'))
+                   for item in warnings):
+            raise ValueError('Missing or inconsistent IMU warning')
+    if (slam.get('sensor') != 'ORB_SLAM3 IMU_STEREO' or vi.get('rotation_time_checked') is not True
+            or not (single or segmented) or slam.get('online_checkpoint') or route.get('policy') != 'vi_only'
+            or 'interpolated_samples' not in audit or audit.get('excluded_tail_frames') not in (0, 1)
+            or route.get('excluded_tail_frames') != audit['excluded_tail_frames']
+            or route.get('method') != ('warning_vi' if warnings else 'vi') or route.get('warnings') != warnings
+            or route.get('sensor') != slam['sensor'] or not attempts or attempts[-1].get('code') != 0
+            or any(item.get('mode') != 'vi' for item in attempts)):
+        raise ValueError('Gravity VI requires validated stereo VI and a matching VI route')
+
+
 def inputs(session, source, args):
     stamp = batch32.dependencies(session, source, args)
     hand = source / 'vidi' / session
@@ -43,19 +72,16 @@ def inputs(session, source, args):
     resolve(args.raw / session, processed, args.profile, batch32.batch31.BUNDLE / 'support/raw5/smpl_opt_v3/engine')
     slam = json.loads((processed / 'orbslam3/slam_metadata.json').read_text())
     route_path = processed / 'orbslam3/route.json'
-    route_hash = None
-    if not args.fresh or route_path.exists() or (processed / 'geometry.json').exists():
-        route = json.loads(route_path.read_text())
-        geometry = json.loads((processed / 'geometry.json').read_text())
-        warnings = (slam.get('vi') or {}).get('validation_warnings', [])
-        mode = 'visual' if slam['sensor'] == 'ORB_SLAM3 STEREO' else ('warning_vi' if warnings else 'vi')
-        if (geometry != route['geometry'] or geometry['session'] != session or geometry['left'] != slam['left_half']
-                or geometry['geometry'] != slam['stereo_geometry_signature'] or route['sensor'] != slam['sensor']
-                or geometry['calibration_sha256'] != metadata['calibration_sha256'] or route['method'] != mode
-                or route['warnings'] != warnings or geometry['selection_sha256'] != upstream.digest(processed / 'stereo_selection.json')
-                or geometry['settings_sha256'] != upstream.digest(processed / 'orbslam3/6.yaml')):
-            raise ValueError('Inconsistent stereo selection, hand calibration or SLAM route')
-        route_hash = upstream.digest(route_path)
+    route = json.loads(route_path.read_text())
+    require_vi(slam, route)
+    geometry = json.loads((processed / 'geometry.json').read_text())
+    if (geometry != route['geometry'] or geometry['session'] != session or geometry['left'] != slam['left_half']
+            or geometry['geometry'] != slam['stereo_geometry_signature']
+            or geometry['calibration_sha256'] != metadata['calibration_sha256']
+            or geometry['selection_sha256'] != upstream.digest(processed / 'stereo_selection.json')
+            or geometry['settings_sha256'] != upstream.digest(processed / 'orbslam3/6.yaml')):
+        raise ValueError('Inconsistent stereo selection, hand calibration or SLAM route')
+    route_hash = upstream.digest(route_path)
     prefix = metadata['prefix']
     if (not isinstance(prefix, int) or prefix <= 0 or not slam['include_calibration_prefix']
             or slam['calibration_prefix_frames'] != prefix or slam.get('online_checkpoint')
@@ -76,6 +102,10 @@ def inputs(session, source, args):
     if args.profile == 'record':
         capture = json.loads((source / 'input.json').read_text())
         ready = json.loads((source / 'ready.json').read_text())
+        binding = ready.get('board_binding')
+        if binding is not None and (binding != json.loads((source / 'board_binding.json').read_text())
+                                    or binding['setup'] != capture['setup'] or binding['record'] != capture['record']):
+            raise ValueError('Inconsistent board binding')
         original = np.load(source / 'clock.npy')
         if (ready['session'] != session or ready['setup'] != capture['setup'] or not capture['setup']
                 or capture['prefix'] != prefix or capture['frames'] != len(original)
@@ -96,8 +126,7 @@ def inputs(session, source, args):
         if model.suffix == '.npz' and upstream.digest(model) != expected:
             raise ValueError('SMPL-H file changed since frontend validation')
         keys.extend([expected, upstream.digest(source / 'job.json'), upstream.digest(ROOT.parent / 'v32_quality/model36.py')])
-    if route_hash:
-        keys.append(route_hash)
+    keys.append(route_hash)
     return hashlib.sha256(json.dumps(keys).encode()).hexdigest()
 
 
@@ -116,8 +145,7 @@ def reconstruct(folder, args, result):
     result.update(stage='inputs', source=str(source))
     stamp = inputs(session, source, args)
     route_path = source / 'processed' / session / 'orbslam3/route.json'
-    if route_path.exists():
-        result['slam_route'] = json.loads(route_path.read_text())
+    result['slam_route'] = json.loads(route_path.read_text())
     attempt = folder / f'worker_{time.time_ns()}.json'
     log = attempt.with_suffix('.log')
     result.update(stage='body', log=str(log))
@@ -136,13 +164,23 @@ def reconstruct(folder, args, result):
             if str(motion['model_sha256']) != job['smplh_sha256']:
                 raise ValueError('Output uses a different SMPL-H model')
         stats.update(model_gender=job['gender'], smplh_sha256=job['smplh_sha256'])
+    binding = result.get('slam_route', {}).get('geometry', {}).get('board_binding')
+    if args.profile == 'record':
+        ready_binding = json.loads((source / 'ready.json').read_text()).get('board_binding')
+        if binding is not None and binding != ready_binding:
+            raise ValueError('Board changed between preparation and tracking')
+        binding = ready_binding
+    if binding:
+        stats.update(board_binding=binding)
+        if binding['warnings'] and stats['status'] == 'SUCCESS':
+            stats['status'] = 'DEGRADED'
     events = json.loads((folder / 'audit/events.json').read_text())['events']
-    visual = stats['sensor'].endswith(' STEREO')
-    degraded_route = result.get('slam_route', {}).get('method') in ('warning_vi', 'visual')
-    if (degraded_route or ((not args.fresh or args.profile == 'record') and visual)) and stats['status'] == 'SUCCESS':
+    if stats['sensor'] != 'ORB_SLAM3 IMU_STEREO' or result['slam_route']['method'] not in ('vi', 'warning_vi'):
+        raise ValueError('Body report does not match VI-only policy')
+    if result['slam_route']['method'] == 'warning_vi' and stats['status'] == 'SUCCESS':
         stats['status'] = 'DEGRADED'
     result.update(**stats, stage='complete', body_s=time.monotonic()-started,
-                  visual_only=visual, high=sum(row['priority'] == 'high' for row in events))
+                  visual_only=False, high=sum(row['priority'] == 'high' for row in events))
     return [dict(session=session, final_sha256=stats['steps']['audit']['final_sha256'], **row) for row in events]
 
 

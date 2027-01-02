@@ -133,11 +133,11 @@ class BoardSpec:
         return cls(
             **pattern,
             first_inner_corner_height_m=float(board["first_inner_corner_height_m"]),
-            heel_midpoint_wall_distance_m=float(board["heel_midpoint_wall_distance_m"]),
+            heel_midpoint_wall_distance_m=(0.0 if board.get("placement") == "floor"
+                                           else float(board["heel_midpoint_wall_distance_m"])),
             placement=str(board.get("placement", "vertical")),
-            heel_midpoint_board_center_distance_m=float(
-                board.get("heel_midpoint_board_center_distance_m", 0.0)
-            ),
+            heel_midpoint_board_center_distance_m=(float(board["heel_midpoint_board_center_distance_m"])
+                                                   if board.get("placement") == "floor" else 0.0),
         )
 
     def gravity_up_axis(self) -> np.ndarray:

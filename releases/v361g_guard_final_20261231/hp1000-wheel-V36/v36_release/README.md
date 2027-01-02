@@ -1,10 +1,16 @@
 # hp1000-wheel V36.1 | 自适应双目标定与原生 VI
 
-## 2026-12-31 · batch361g 地图与 Y=0 对齐实验版
+## 2027-01-02 · Session 标定与多图 VI 修订（仅双目 + IMU）
 
-本版以 `batch361g_gravity.zip` 为基线。请用新工作目录和运行标识。首次部署仍需原模型、引擎和环境。除下述差异外，沿用原批处理入口和安装步骤。
+优先使用本条 `Parameter/calibration_board.json` 的几何、摆放、站距与首角高度。几何不全或冲突不猜。仅有几何的 L 记录请准备授权的 `common/SMPL_L_20261230_2226/LSequence.csv`，离线副本设置 `HP_LSEQUENCE_CSV` 绝对路径。按记录 ID 唯一匹配，CSV 格长单位为毫米。平放只取脚跟中点到棋盘图案中心，竖放只取到墙面，允许正的非预设站距。旧双目标定中明确的摆放和对应距离可带告警使用。未确认的板位、人员冲突不能静默替代。原先只有几何的蓝衣 RAW 同样需要可靠登记。待核和首角高度假设写入 `board_binding`，检查 `route.json`。逐记录模式需匹配的外部 `record_stage.py` 和引擎。禁止复用旧断点。
 
-- `code/fusion.py` 和 `v36_release/adapter/fusion.py` 仅对 `tpose_gravity_shortest_arc` 估计绕静态重力轴的缺失转角。输入为四个曝光间隔的陀螺积分和视觉相对旋转。每三个 2 秒时间块留出一个，运动不足或验证未通过时沿用原值。通过后重新生成头部观测，诊断见 `head_imu_metadata.json` 的 `head_imu.motion_check`。继续使用已融合的 `--fresh` 数据将跳过此步骤。
+原生 VI 保留各地图内部运动。每张新图首次有效位姿与前段末有效位姿临时重合，重访沿用既有变换；保留原生帧表、地图 ID 及断点。多图为 `warning_vi`，并非已完成跨图配准，不能据此计算跨断点速度、步长或全局漂移。融合仍为单次共享重力；以下历史测试不是本版验收结果。
+
+## 2026-12-31 · V36.1g World 单次共享重力融合兼容版
+
+本版以 `batch361g_world.zip` 为基线。请用新工作目录和运行标识。首次部署仍需原模型、引擎和环境。默认只做一次共享重力与漂移校正及融合，不按骨盆偏差重算。
+
+- `code/fusion.py` 和 `v36_release/adapter/fusion.py` 仅对 `tpose_gravity_shortest_arc` 估计绕静态重力轴的缺失转角。输入为四个曝光间隔的陀螺积分和视觉相对旋转。每三个 2 秒时间块留出一个。默认 `apply=False`，即使验证通过也只记录诊断，不改写安装角或重建头部观测。诊断见 `head_imu_metadata.json` 的 `head_imu.motion_check`。继续使用已融合的 `--fresh` 数据将跳过此步骤。
 - 后端 `v31_batch/process.py` 自动把稀疏地图写入 `final/smplh.npz`。`map_native_xyz` 是经 Atlas 和棋盘变换的原图，`map_camera_xyz` 是观测关键帧的相机局部点，`map_xyz` 是按人体拟合相机转回世界系的点。`map_source_frame` 是含标定前缀、从零开始的原始曝光序号。`map_point_index` 对应原始点表数据行，`map_uv` 保留原始观测像素。坐标单位为米。缺少点表时检查 `final/status.json` 的 `scene_map` 状态。原始 SLAM 文件和最初光心保留。
 - 深度注册是独立的可选步骤。在 `hp1000-wheel-V36` 目录运行以下命令，其中第二个参数为相应会话的 processed 目录，输出必须使用新路径。
 
@@ -30,12 +36,12 @@ python -B v31_batch/scene_map.py "$BODY/final/smplh.npz" "$FRESH/processed/$SESS
 
 ## V36.1 前端
 
-基线为 `hp1000-wheel-V36_20261229.zip`，SHA-256 `eb05b825f5257e3d7cd82913b878109d31947d43dda9b210e802e094d6b92c2f`。`adapter/v15` 的 12 个模块与 `adapter/scripts/calibrate_0912_device.py` 来自 `humanplus-ai/EgoGarment-Reconstruction` 的 `recon/v1.5-stereo-selection` 提交 `23163aadbd0da95d287d3064541ec6ee54b730c4`。V36.1 在 `adapter/adaptive.py` 中整合选参、检查与回退。未改 ORB-SLAM3 C++、FGP/LIP、体型、身体支撑与手部拟合参数。必须使用新工作目录及新 `--runtime-id`，不要沿用 V36 的断点。
+基线为 `hp1000-wheel-V36_20261229.zip`，SHA-256 `eb05b825f5257e3d7cd82913b878109d31947d43dda9b210e802e094d6b92c2f`。`adapter/v15` 的原始 12 个模块与 `adapter/scripts/calibrate_0912_device.py` 来自 `humanplus-ai/EgoGarment-Reconstruction` 的 `recon/v1.5-stereo-selection` 提交 `23163aadbd0da95d287d3064541ec6ee54b730c4`。V36.1 在 `adapter/adaptive.py` 中整合选参、检查与 VI 路由，本版另加 `vi_imu_stream.py`。未改 ORB-SLAM3 C++、FGP/LIP、体型、身体支撑与手部拟合参数。必须使用新工作目录及新 `--runtime-id`，不要沿用 V36 的断点。
 
 - 每条录制根据棋盘评估原参数、保留内参重估外参、可用专业包的双眼排列和本场重标定。视角足够时按时间留出，原参数训练帧未知；不足时明确记录未独立切分。按尺度、极线误差和重投影误差排序，最终还要通过物理左右眼、正视差和独立自检。`stereo_selection.json` 记录候选及淘汰原因，`geometry.json` 记录胜者、原始与选定左眼、摘要和几何签名。只改工作目录。
-- 只考虑清单绑定、匹配当前原始双目几何并通过校验的同条 VI 参数；重估双目后独立标定 VI。有限的半段旋转差单项 ≥1° 可带警告继续；半段时差必须 <3 ms，留出相对旋转 P95 必须 <1°，保留可观测性、激励、采样间隔、初始化、BA2 和最终单地图检查。中点平移仍是假设。跟踪使用深度 8 的有序预取，不抽帧。
-- VI 观测不足、激励或独立验证未通过时可加密棋盘角点重试一次。明确的 VI 质量拒绝（包括采样覆盖、过大间隔、初始化或断图）隔离至 `rejected_vi`，独立进程用相同几何从第零帧跑一次纯双目。程序异常、导出损坏、非有限时钟、标定不一致不触发该回退。超出 IMU 覆盖的单个尾帧不外推、不复制，保留缺测。纯视觉沿用原 Atlas 处理，后端按有效段和地图断点审计。
-- `orbslam3/route.json` 与批次 `slam_route` 区分 `vi`、`warning_vi`、`visual`，记录告警、尝试原因、耗时与排除的尾帧。告警及回退的整条状态至少为 `DEGRADED`，不覆盖 `PARTIAL`。历史 `--fresh` 无选参记录时沿用历史传感器，不伪造新选参。
+- 只考虑清单绑定、匹配当前原始双目几何并通过校验的同条 VI 参数；重估双目后独立标定 VI。有限的半段旋转差单项 ≥1° 可带警告继续；半段时差必须 <3 ms，留出相对旋转 P95 必须 <1°，保留可观测性、激励、采样间隔、初始化、BA2 和最终分图一致性检查。中点平移仍是假设。跟踪使用深度 8 的有序预取，不抽帧。
+- VI 观测不足、激励或独立验证未通过时可加密棋盘角点重试一次。强制使用原生双目 + IMU，不再回退纯双目。帽载 IMU 的内部间隔超过实测中位周期 1.5 倍时，六通道在实测端点间线性补点，不改原始文件。超过 100 ms 另计数。首尾不外推，仅允许排除一个无覆盖尾帧。重复且一致的样本去重，冲突拒绝。频率误差超过 5% 告警，超过 25% 拒绝。补点不能恢复真实缺失运动。
+- `orbslam3/route.json` 和批次 `slam_route` 只允许 `policy=vi_only` 下的 `vi`、`warning_vi`。`slam_metadata.json` 的 `vi.input_audit` 记录实际补点，`imu_review` 和 `disconnected_native_maps` 可并存。告警使 `SUCCESS` 变为 `DEGRADED`，保留 `PARTIAL`。整段 IMU 缺失、覆盖不足、初始化或 BA2 未完成、无可用位姿等仍可失败。跟踪子进程失败保留 `orbslam3/vi_failure.json`，无成功路由，批次继续处理其他录制。
 
 ## V36 继承自上一版的改动
 
@@ -66,7 +72,7 @@ python -B v36_release/wheel36.py "$PWD/out_raw" --raw "$raw" --v24 "$v24" \
   --runtime-id wheel-local-01 --device 0 --profile male_171 session_20260909_160259
 ```
 
-输入是 `$raw/session_YYYYMMDD_HHMMSS`，需完整视频、IMU、T-pose、标定和时钟文件，见 `v32_quality/upstream.py` 的 `preflight`。默认优先 ORB-SLAM3 原生双目 + IMU，保留标定前缀，逐帧跟踪。即使 `--v24` 指向外部环境，双目标定与跟踪仍用包内适配器。专业包从引擎 `data/Pi*_stereo1_calibration` 读取；没有时仅使用其余候选。外部参数包变更须更换运行标识和工作目录。
+输入是 `$raw/session_YYYYMMDD_HHMMSS`，需完整视频、IMU、T-pose、标定和时钟文件，见 `v32_quality/upstream.py` 的 `preflight`。强制使用 ORB-SLAM3 原生双目 + IMU，保留标定前缀，逐帧跟踪。即使 `--v24` 指向外部环境，双目标定与跟踪仍用包内适配器。专业包从引擎 `data/Pi*_stereo1_calibration` 读取；没有时仅使用其余候选。外部参数包变更须更换运行标识和工作目录。
 
 异机没有原 `v24_raw5` 时，可将 `--v24` 指向包内 `v36_release/adapter`，先修改其 `env.sh` 中的外部 `gpu_hour_1222/env.sh` 路径并配置 `models/vidihand_v2/{projector,vdm}.safetensors`。还必须有匹配的 `recovery/raw5` 运行树或等价环境：`smpl_opt_v3/engine`、FGP/LIP、`v8_exact_1222`、`vidi_ik_v8`、ViDiHand2/MANO、原生 ORB-SLAM3 和词典、Foundation 深度及 `gpu_hour_1222/bin/depth.py`、底层库与相应授权权重。入口和环境变量见 `adapter/step.sh` 与 `adapter/env.sh`。未在无这些依赖的机器验证 RAW；不要只解压本包就启动整库。`package.py` 是原服务器打包工具，不是安装步骤。
 
@@ -78,11 +84,11 @@ python -B v36_release/wheel36.py "$PWD/out_body" --raw "$raw" --fresh "$v24/fres
   --runtime-id wheel-local-01 --device 1,2 --profile male_171 "${sessions[@]}"
 ```
 
-`--fresh` 需要 `processed/<会话>` 下的标定、SLAM、IMU、LIP、融合及完整米制深度和 `vidi/<会话>` 下的 `input.json`、`mano.npz`，仍读取 `--raw` 的时钟和传感器。此模式不重新选择 SLAM；历史来源为纯双目的会话不会变成 VI。与 `--fresh` 互斥的 `--front-root` 可指向本版之前生成的前端目录，此时仍核对九阶段的依赖和产物。不要把单条轨迹或残缺上游目录当作 `--fresh`。
+`--fresh` 需要 `processed/<会话>` 下的标定、SLAM、IMU、LIP、融合及完整米制深度和 `vidi/<会话>` 下的 `input.json`、`mano.npz`，仍读取 `--raw` 的时钟和传感器。此模式不重新选择 SLAM；必须提供本版 `geometry.json`、`orbslam3/route.json`、最终 VI 元数据和 IMU 审计，拒绝旧纯双目及缺少路由的结果。与 `--fresh` 互斥的 `--front-root` 可指向本版之前生成的前端目录，此时仍核对九阶段的依赖和产物。不要把单条轨迹或残缺上游目录当作 `--fresh`。
 
 ## 逐记录 NAS 模式
 
-仅限已经配置好匹配的 `stage.py`、只读 NAS、授权白名单、环境脚本、运行库与 GPU 锁的厦大环境。不要公开包含录制参数或原始路径的工作目录。`bind` 核对原始眼序、授权、参数和体型；工作目录另存本场校验后的眼序。标定前缀头显 IMU 间隔超过 10 ms 或少于 100 个间隔时禁用 VI，仍须通过双目 QA 和人体 IMU 检查。板位不明、体型不支持、时钟异常仍停止。可设 `V36_PACKAGES_ROOT` 指向含专业标定子目录的授权路径。厦大原引擎未发现这些包，不能假定与本机候选集合相同。
+仅限已经配置好匹配的 `stage.py`、只读 NAS、授权白名单、环境脚本、运行库与 GPU 锁的厦大环境。不要公开包含录制参数或原始路径的工作目录。`bind` 核对原始眼序、授权、参数和体型；工作目录另存本场校验后的眼序。预检要求标定前缀至少 31 个实测头显 IMU 样本，保存 `vi_precheck.json`。仍须通过双目 QA 和人体 IMU 检查。板位不明、体型不支持、时钟异常仍停止。可设 `V36_PACKAGES_ROOT` 指向含专业标定子目录的授权路径。厦大原引擎未发现这些包，不能假定与本机候选集合相同。
 
 ```bash
 src=$PWD
@@ -106,11 +112,11 @@ NAS 前端是独立适配器，不是下述本机九阶段断点调度。`failed
 - `--device` 使用空闲卡编号列表，同一批次每卡同时处理一条，不对其他进程锁卡。先单卡小批试跑，确认 CPU、内存、磁盘和 I/O 再增卡。RAW 需要保存各阶段工作目录；`ready` 使用相对链接，不要只移动或清除单个阶段。
 - IMU 后并发 LIP 和双目标定；之后并发 SLAM、安装标定及同一卡上依次执行的手部与全帧深度。对齐等待 SLAM 和安装标定，融合在所需输入完成后运行。后端每会话单进程加载，四阶段分别落盘。没有抽帧加速、降分辨率或减少拟合迭代。
 - `--timeout` 默认 3600 秒，分别作用于每次前端命令和每条完整后端进程。超时终止对应进程组。相同输入和命令可重试，未完成阶段重新计算；已完成阶段校验通过则复用。输入路径、大小、时间戳、代码及阶段产物参与校验，并非哈希全部原片。外部环境、权重或引擎变更必须更新 `--runtime-id` 并换新输出目录。损坏、依赖变更和同会话并发写入均拒绝覆盖。
-- 每轮有独立 `batch_*.jsonl` 和 `batch_*.review.jsonl`。单条失败记录 `stage`、`reason`，后续照跑；只要有 `FAILED` 就返回非零。`SUCCESS` 不等于没有复核事件；`DEGRADED` 可能为双小腿断采、缺可见手、支撑回退、RAW 纯视觉回退或缺高度证据；`PARTIAL` 含无效跟踪帧。手拟合 OOM 不发布关闭拟合的替代结果。只消费批次清单中完成并符合业务要求的会话，不要按 NPZ 是否存在判断成功。
+- 每轮有独立 `batch_*.jsonl` 和 `batch_*.review.jsonl`。单条失败记录 `stage`、`reason`，后续照跑；只要有 `FAILED` 就返回非零。`SUCCESS` 不等于没有复核事件；`DEGRADED` 可能为双小腿断采、缺可见手、支撑回退、VI 或板位告警或缺高度证据；`PARTIAL` 含无效跟踪帧。手拟合 OOM 不发布关闭拟合的替代结果。只消费批次清单中完成并符合业务要求的会话，不要按 NPZ 是否存在判断成功。
 - `<会话>/final/smplh.npz` 是正式结果；仅使用 `tracking_valid`，跨帧计算还需 `edge`，禁止跨缺口或地图重置连接。`prepare/base.npz` 是中间结果；`audit/events.json` 列出断采、滑步、失跟、地图切换和高度不一致等复核事件；`height/height.npz` 为诊断，不回写人体或相机。
 - 延续既有求解：保留骨盆低频 yaw 与锁骨补偿，旋转残差只分给颈和头，先支撑后手部重拟合，不可见段使用有条件的运动趋势。平地强约束是每个有效帧双脚合并的最低足底 Y=0，不是双脚同时贴地。不生成补步，不宣称已解决跳跃、台阶、滑步、安装漂移或丢帧。
 
-## 2026-12-30 V36.1 本机开发验证
+## 2026-12-30 V36.1 本机开发验证（旧版，含现已移除的纯双目回退和 10 ms 拒绝策略）
 
 - 清毛刺 `160259` 仅测试标定和完整 SLAM：保留内参、重估外参，236 个共同视角，RMS 0.135 px，极线 P95 0.098 px。VI 正式段跟踪 1676/1677，40 个失跟在前缀，另 1 个尾帧缺 IMU。未测人体后端。
 - 拉窗帘 `171642` 从原片跑到 SMPL-H：原参数获选，半段旋转差 1.289°，半段时差 0.914 ms，双向留出 P95 最大 0.707°，`warning_vi`。前缀失跟 28 帧，正式段跟踪 2023/2024，末帧缺 IMU，人体有效 2014/2015，`PARTIAL`，另有 12 个滑步复核窗口。正式曝光时长 67.185 秒，墙钟 319.25 秒（4.75 倍，包含标定前缀计算）。另在独立工作区注入 IMU 预检拒绝，纯双目真实跟踪 3044/3044（含前缀）。未把故障注入当成自然失败。跟踪覆盖不是轨迹或人体精度。

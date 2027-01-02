@@ -22,7 +22,7 @@
 * C++ ``libslam.so`` 把 Sophus ENSURE 改成非致命；非法 ``Tcw`` → LOST + ResetActiveMap；
 * wrapper / 本脚本再拦一层 NaN，并定期写 checkpoint；
 * 纯双目进程异常退出时从 checkpoint 续跑，并拼接重启的 Atlas 子图；
-* VI 保留诊断后停止，必须从头重跑；最终原生地图不做启发式拼接。
+* VI 保留原生地图；不连通的地图按独立局部段输出，跨图变换仅是下游坐标约定。
 
 改文件顶部 ``RUN`` 后直接运行::
 
@@ -58,7 +58,7 @@ from slam_pipeline.orb_slam3_pipeline.compatibility import (
     legacy_xz_enabled, require_stereo_compatibility, stereo_geometry_signature,
 )
 from slam_pipeline.orb_slam3_pipeline.vi_slam_settings import resolve_vi_profile, emit_vi_slam_settings
-from slam_pipeline.orb_slam3_pipeline.imu_slam_stream import IMUFrameStream, load_imu_for_slam
+from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import IMUFrameStream, load_imu_for_slam
 
 RUN = dict(
     session_dir=capture_session_dir(),
@@ -400,7 +400,7 @@ def merge_final_frame_poses(
 
 def merge_native_frame_poses(path: Path, input_time: np.ndarray,
                              online_world_camera: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
-    """Keep final native camera poses; reject disconnected maps before publication."""
+    """Keep the native final pose and map ID of each matched exposure."""
     from scipy.spatial.transform import Rotation
 
     raw = np.loadtxt(path, ndmin=2)
@@ -414,10 +414,6 @@ def merge_native_frame_poses(path: Path, input_time: np.ndarray,
     raw = raw[np.sort(first)]
     if np.any(np.diff(raw[:, 0]) <= 0) or np.any(raw[:, 1] < 0) or np.any(raw[:, 1] != raw[:, 1].astype(int)):
         raise ValueError('Invalid native trajectory time or map IDs')
-    maps = np.unique(raw[:, 1].astype(np.int64))
-    if len(maps) != 1:
-        raise RuntimeError(f'Native VI has disconnected final maps {maps.tolist()}; '
-                           'native exports retained, no heuristic stitching or downstream publication')
     right = np.clip(np.searchsorted(input_time, raw[:, 0]), 0, len(input_time)-1)
     left = np.maximum(right-1, 0)
     indices = np.where(abs(input_time[left]-raw[:, 0]) < abs(input_time[right]-raw[:, 0]), left, right)
@@ -432,6 +428,35 @@ def merge_native_frame_poses(path: Path, input_time: np.ndarray,
     map_ids = np.full(len(input_time), -1, dtype=np.int64)
     map_ids[indices] = raw[:, 1].astype(np.int64)
     return final, map_ids, len(indices)
+
+
+def native_segments(poses, states, labels):
+    groups = np.unique(labels[labels >= 0])
+    valid = np.flatnonzero((states == _TRACKING_STATE_OK) & (labels >= 0))
+    if not len(valid):
+        raise RuntimeError('Native VI has no usable final poses')
+    if len(groups) == 1:
+        return poses, dict(policy='native_final_single_map', n_resets=0, map_transforms={}, used_map_id=True)
+    changes = np.flatnonzero(np.diff(labels[valid])) + 1
+    transforms = {int(labels[valid[0]]): np.eye(4)}
+    for index in changes:
+        previous, current = valid[index-1:index+1]
+        group = int(labels[current])
+        if group not in transforms:
+            anchor = transforms[int(labels[previous])] @ poses[previous]
+            transforms[group] = anchor @ np.linalg.inv(poses[current])
+    aligned = poses.copy()
+    for group, transform in transforms.items():
+        selected = labels == group
+        aligned[selected] = transform @ poses[selected]
+    if not np.isfinite(aligned[valid]).all():
+        raise ValueError('Non-finite native map transform')
+    def max_jump(path):
+        return float(np.linalg.norm(np.diff(path[valid, :3, 3], axis=0), axis=1).max(initial=0.))
+    return aligned, dict(policy='native_final_segmented', global_registration=False,
+                         bridge='first_valid_pose_to_previous_valid_pose', used_map_id=True,
+                         n_resets=len(changes), reset_frames=valid[changes].tolist(), map_transforms=transforms,
+                         max_ok_jump_m_before=max_jump(poses), max_ok_jump_m_after=max_jump(aligned))
 
 
 def _write_final_products(
@@ -529,11 +554,14 @@ def _write_final_products(
 
     if vi_profile is None:
         frame_map_id = try_load_trajectory_map_id(output_dir, time_s)
-    world_camera, stitch_stats = stitch_atlas_camera_world(
-        world_camera, state_array, time_s, map_id=frame_map_id
-    ) if vi_profile is None else (world_camera, dict(
-        policy='native_final_single_map', n_resets=0, map_transforms={}, used_map_id=True,
-    ))
+        world_camera, stitch_stats = stitch_atlas_camera_world(
+            world_camera, state_array, time_s, map_id=frame_map_id)
+    else:
+        world_camera, stitch_stats = native_segments(world_camera, state_array, frame_map_id)
+        if stitch_stats['policy'] == 'native_final_segmented':
+            warning = dict(code='disconnected_native_maps', global_registration=False,
+                           resets=stitch_stats['n_resets'])
+            vi_profile = dict(vi_profile, validation_warnings=[*vi_profile.get('validation_warnings', []), warning])
     stitch_stats = serialize_atlas_stitch_stats(stitch_stats)
     if int(stitch_stats["n_resets"]) > 0:
         print(
@@ -554,6 +582,9 @@ def _write_final_products(
         if int(tracked.sum()) > 1
         else 0.0
     )
+    if stitch_stats.get('policy') == 'native_final_segmented':
+        edges = tracked[1:] & tracked[:-1] & (frame_map_id[1:] == frame_map_id[:-1])
+        travelled = float(np.linalg.norm(np.diff(positions, axis=0)[edges], axis=1).sum())
     torch.save(
         {
             "video_frame_offset": torch.tensor(offsets, dtype=torch.int64),
@@ -672,7 +703,9 @@ def run_slam_track_segment(
     indices, utc = load_formal_frames(session_dir, include_calibration_prefix=include_calib)
     count = len(indices) if max_frames <= 0 else min(len(indices), int(max_frames))
     seconds = (utc - utc[0]) / config.NANOSECONDS_PER_SECOND
-    vi_profile = resolve_vi_profile(session_dir, document, sensor=sensor,
+    if sensor is not None and sensor != 'imu_stereo':
+        raise ValueError('VI-only tracking requires imu_stereo')
+    vi_profile = resolve_vi_profile(session_dir, document, sensor='imu_stereo',
                                     profile_path=vi_profile_path, translation=vi_translation)
     imu_stream = None
     requested_count = count
@@ -683,6 +716,10 @@ def run_slam_track_segment(
             session_dir, time_origin_utc_ns=int(utc[0]), time_offset_s=vi_profile['time_offset_s']),
             seconds[:count], frequency_hz=vi_profile['noise']['frequency_hz'])
         count = min(count, imu_stream.covered_frames)
+        if imu_stream.warning:
+            vi_profile = dict(vi_profile, validation_warnings=[*vi_profile.get('validation_warnings', []),
+                                                               imu_stream.warning])
+            print('[slam] IMU review:', imu_stream.warning, flush=True)
         settings_path = emit_vi_slam_settings(output_dir, settings_id=settings_id, profile=vi_profile)
         layout = {**layout, 'settings_path': str(settings_path)}
         print(f"[slam] IMU_STEREO: {vi_profile['translation_choice']} translation; "
@@ -691,7 +728,7 @@ def run_slam_track_segment(
               f"noise_verified={vi_profile.get('noise_verified', False)}; "
               f"tail frames excluded={requested_count-count}", flush=True)
     else:
-        print('[slam] STEREO: pure visual tracking (no selected checked VI profile)', flush=True)
+        raise ValueError('VI-only tracking requires a checked VI profile')
     checkpoint_path = output_dir / _CHECKPOINT_NAME
     existing = _load_checkpoint(checkpoint_path) if start_offset > 0 else None
 
@@ -719,10 +756,7 @@ def run_slam_track_segment(
         vocab=str(slam_dir / "Vocabulary" / "ORBvoc.txt"),
         settings_dir=str(settings_dir) + "/",
     )
-    if vi_profile is not None:
-        SLAM.init_imu_stereo(int(settings_id), show_viewer=bool(show_viewer))
-    else:
-        SLAM.init_stereo(int(settings_id), show_viewer=bool(show_viewer))
+    SLAM.init_imu_stereo(int(settings_id), show_viewer=bool(show_viewer))
 
     seconds = (utc - utc[0]) / config.NANOSECONDS_PER_SECOND
     offsets: list[int] = []
@@ -730,10 +764,8 @@ def run_slam_track_segment(
     states: list[int] = []
     inliers: list[int] = []
     diagnostics: list[np.ndarray] = []
-    telemetry = None
-    if vi_profile is not None:
-        telemetry = (output_dir / _TELEMETRY_NAME).open('w', buffering=1)
-        telemetry.write('frame,time_s,state,inliers,map_id,initialized,ba1,ba2,bgx,bgy,bgz,bax,bay,baz,keyframes,resets,map_creations\n')
+    telemetry = (output_dir / _TELEMETRY_NAME).open('w', buffering=1)
+    telemetry.write('frame,time_s,state,inliers,map_id,initialized,ba1,ba2,bgx,bgy,bgz,bax,bay,baz,keyframes,resets,map_creations\n')
     lost_hits = 0
     started = time.time()
     complete = False
@@ -754,14 +786,11 @@ def run_slam_track_segment(
     )
     try:
         for offset, left, right in pairs:
-            if imu_stream is not None:
-                pose, state, matched = SLAM.track_imu_stereo(
-                    left, right, float(seconds[offset]), imu_stream.take(float(seconds[offset])))
-                diag = SLAM.get_tracking_diagnostics()
-                diagnostics.append(diag)
-                telemetry.write(','.join(map(str, [offset, seconds[offset], state, matched, *diag])) + '\n')
-            else:
-                pose, state, matched = SLAM.track_stereo(left, right, float(seconds[offset]))
+            pose, state, matched = SLAM.track_imu_stereo(
+                left, right, float(seconds[offset]), imu_stream.take(float(seconds[offset])))
+            diag = SLAM.get_tracking_diagnostics()
+            diagnostics.append(diag)
+            telemetry.write(','.join(map(str, [offset, seconds[offset], state, matched, *diag])) + '\n')
             pose_np, state = _sanitize_pose(pose, state)
             if state == _TRACKING_STATE_LOST:
                 lost_hits += 1
@@ -796,16 +825,14 @@ def run_slam_track_segment(
                     f"{f' lost={lost_hits}' if lost_hits else ''}",
                     flush=True,
                 )
-            if imu_stream is not None:
-                time.sleep(max(0., frame_stride / 30. - (time.monotonic() - cycle_start)))
-                cycle_start = time.monotonic()
+            time.sleep(max(0., frame_stride / 30. - (time.monotonic() - cycle_start)))
+            cycle_start = time.monotonic()
         complete = bool(offsets) and offsets[-1] == ((count - 1) // frame_stride) * frame_stride
         if not complete:
             raise RuntimeError('Stereo video ended before all requested frames were tracked')
     finally:
         pairs.close()
-        if telemetry is not None:
-            telemetry.close()
+        telemetry.close()
         if offsets:
             merged_o, merged_p, merged_s, merged_i = _merge_checkpoint_lists(
                 existing, offsets=offsets, poses_tcw=poses, states=states, inliers=inliers
@@ -858,8 +885,8 @@ def run_slam_track_segment(
         slam_cls=SLAM,
         restarts=restarts,
         vi_profile=vi_profile,
-        imu_audit=imu_stream.audit if imu_stream is not None else None,
-        diagnostics=diagnostics if vi_profile is not None else None,
+        imu_audit=imu_stream.audit,
+        diagnostics=diagnostics,
     )
 
 
@@ -899,7 +926,7 @@ def run_slam(
     """跑一遍双目 SLAM；可选用子进程隔离并在 abort 后续跑。"""
     if frame_stride < 1:
         raise ValueError('frame_stride must be positive')
-    vi_profile = resolve_vi_profile(session_dir, load_stereo_layout(output_dir))
+    vi_profile = resolve_vi_profile(session_dir, load_stereo_layout(output_dir), sensor='imu_stereo')
     checkpoint_path = output_dir / _CHECKPOINT_NAME
     if checkpoint_path.is_file():
         checkpoint_path.unlink()

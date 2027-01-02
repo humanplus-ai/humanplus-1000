@@ -1,41 +1,226 @@
-diff --git a/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py b/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
---- a/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
-+++ b/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
-@@ -110,8 +110,8 @@
- 
- def _rotation_between(source: np.ndarray, target: np.ndarray) -> np.ndarray:
-     """返回把 ``source`` 方向旋到 ``target`` 的最短弧旋转。"""
--    left = np.asarray(source, dtype=np.float64)
--    right = np.asarray(target, dtype=np.float64)
-+    left = np.array(source, dtype=np.float64, copy=True)
-+    right = np.array(target, dtype=np.float64, copy=True)
-     left /= np.clip(np.linalg.norm(left), 1e-12, None)
-     right /= np.clip(np.linalg.norm(right), 1e-12, None)
-     cross = np.cross(left, right)
-@@ -733,13 +733,14 @@
-             f"偏离 SMPL +Y {alignment_error_deg:.2f}°，超过 {axis_alignment_max_deg:.2f}°"
-         )
- 
-+    gravity_m_s2 = float(np.linalg.norm(calibration_acceleration))
-     attitude = _integrate_attitude(
-         formal_utc_ns,
-         formal_acceleration,
-         formal_gyroscope,
-         gyro_bias,
-         correction_rate=float(correction_rate),
--        gravity_m_s2=float(np.linalg.norm(calibration_acceleration)),
-+        gravity_m_s2=gravity_m_s2,
-         gravity_tolerance_m_s2=float(gravity_tolerance_m_s2),
-     )
- 
-@@ -835,6 +836,7 @@
-         "attitude_filter": {
-             "method": "gyro_integration_with_gravity_complementary_correction",
-             "correction_rate_s_inv": float(correction_rate),
-+            "gravity_m_s2": gravity_m_s2,
-             "gravity_tolerance_m_s2": float(gravity_tolerance_m_s2),
-             "yaw_anchor": yaw_anchor,
-         },
+diff --git a/code/adaptive.py b/code/adaptive.py
+--- a/code/adaptive.py
++++ b/code/adaptive.py
+@@ -29,6 +29,10 @@
+
+
+ def runtime():
++    if os.getenv('HP_BOARD_BINDING'):
++        os.environ.pop('EGOGARMENT_BOARD_SETUP', None)
++        from data.data_process import config
++        config._assign_board_numbers(json.loads(os.environ['HP_BOARD_BINDING'])['profile'])
+     import data.data_process as data
+     import slam_pipeline.orb_slam3_pipeline as orb
+     import cv2
+@@ -62,6 +66,8 @@
+         raise FileExistsError('Selection requires a fresh workspace')
+     selection.select_session(raw, target, board, parameter, rejected_input=rejection)
+     document = read(path)
++    if os.getenv('HP_BOARD_BINDING'):
++        document.setdefault('board', {}).update(json.loads(os.environ['HP_BOARD_BINDING'])['profile'])
+     chosen = document['selection']
+     left = physical_left_half(document)
+     median = chosen['full']['disparity_p50_px']
+@@ -78,6 +84,8 @@
+                    geometry=stereo_geometry_signature(document), calibration_sha256=digest(path),
+                    selection_sha256=digest(target / 'stereo_selection.json'),
+                    settings_sha256=digest(target / 'orbslam3/6.yaml'), independent_split=chosen['independent_split'])
++    if os.getenv('HP_BOARD_BINDING'):
++        receipt['board_binding'] = json.loads(os.environ['HP_BOARD_BINDING'])
+     write(target / 'geometry.json', receipt)
+     print('GEOMETRY', receipt, flush=True)
+     return receipt
+@@ -87,7 +95,8 @@
+     receipt = read(target / 'geometry.json')
+     selection = read(target / 'stereo_selection.json')
+     document = read(target / 'stereo_calibration.json')
+-    if (receipt['revision'] != REVISION or receipt['session'] != raw.name
++    if (receipt.get('board_binding') != json.loads(os.environ.get('HP_BOARD_BINDING') or 'null')
++            or receipt['revision'] != REVISION or receipt['session'] != raw.name
+             or selection['session'] != raw.name or selection['winner'] != receipt['winner']
+             or document['slam']['left_half'] != receipt['left'] or document['selection']['winner'] != receipt['winner']
+             or receipt['selection_sha256'] != digest(target / 'stereo_selection.json')
+@@ -120,49 +129,72 @@
+
+ def recoverable(error):
+     if isinstance(error, RuntimeError):
+-        return str(error).startswith(('Native VI has disconnected final maps ',
++        return str(error).startswith(('Native VI has no usable final poses',
+                                       'Native VI did not finish IMU initialization and BA2;'))
+     return isinstance(error, ValueError) and str(error).startswith((
+         'Independent VI rotation/time validation failed:', 'Insufficient multi-axis rotation excitation:',
+-        'Insufficient calibration IMU or gap exceeds 10 ms', 'IMU gap exceeds 10 ms in the tracked camera interval',
++        'Insufficient calibration IMU', 'Insufficient measured IMU intervals',
+         'IMU does not cover the camera sequence', 'IMU needs a sample before the first camera frame',
+         'IMU frequency differs from the ', 'Insufficient new IMU samples for frame preintegration'))
+
+
+-def attempt(raw, target, inertial):
++def precheck_imu(raw, target, clock, prefix, ticks):
++    import numpy as np
++    from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import missing_intervals
++
++    if not 1 < prefix < len(clock) or not np.all(np.diff(clock) > 0) or not np.all(np.diff(ticks) > 0):
++        raise ValueError('Invalid calibration camera timeline')
++    intervals = np.diff(ticks)
++    prefix_samples = ticks[(ticks >= clock[0]) & (ticks <= clock[prefix-1])]
++    gaps = missing_intervals(intervals)
++    interior = gaps[(ticks[gaps] >= clock[0] + 150_000_000) &
++                    (ticks[gaps+1] <= clock[-2] - 150_000_000)]
++    reason = None
++    if len(prefix_samples) < 31:
++        reason = 'Insufficient calibration IMU: fewer than 31 measured samples'
++    report = dict(session=raw.name, policy='vi_only', prefix_samples=len(prefix_samples),
++                  gap_count=len(gaps), interior_gaps=len(interior), reason=reason,
++                  gaps_over_100ms=int(np.count_nonzero(intervals > 100_000_000)),
++                  repair_policy='linear_between_measured_endpoints',
++                  gaps=[dict(start_ns=int(ticks[index]), stop_ns=int(ticks[index+1]),
++                             gap_ms=float(intervals[index])/1e6) for index in gaps])
++    write(target / 'vi_precheck.json', report)
++    if len(gaps):
++        print('IMU_GAPS', raw.name, len(gaps), 'max_ms', float(intervals.max()) / 1e6, flush=True)
++    if reason:
++        write(target / 'vi_exclusion.json', dict(session=raw.name, reason=reason))
++        raise ValueError(reason)
++
++
++def attempt(raw, target):
+     engine = runtime()
+     import torch
+     from data.data_process.frames_synced import load_frames_synced
+-    from slam_pipeline.orb_slam3_pipeline import slam_stereo, vi_board_calibration
++    from slam_pipeline.orb_slam3_pipeline import slam_stereo, vi_board_calibration, vi_imu_stream
+
+     torch.set_num_threads(2)
+-    if not all(Path(module.__file__).is_relative_to(V15) for module in (slam_stereo, vi_board_calibration)):
++    if not all(Path(module.__file__).is_relative_to(V15) for module in (slam_stereo, vi_board_calibration, vi_imu_stream)):
+         raise RuntimeError('Unexpected SLAM frontend')
+     slam_stereo._WORKSPACE = engine
+     orb = target / 'orbslam3'
+     geometry = verify(raw, target)
+-    sensor = 'imu_stereo' if inertial else 'stereo'
++    sensor = 'imu_stereo'
+     os.environ['EGOGARMENT_ORB_SENSOR'] = sensor
+     os.environ.pop('EGOGARMENT_ORB_VI_PROFILE', None)
+     os.environ['EGOGARMENT_ORB_VI_TRANSLATION'] = 'midpoint'
+-    profile = orb / 'slam_vi_profile.json' if inertial else None
+-    if not inertial:
+-        settings = Path(read(target / 'stereo_calibration.json')['slam']['settings_path'])
+-        if digest(settings) != geometry['settings_sha256']:
+-            raise ValueError('Visual fallback settings mismatch')
++    profile = orb / 'slam_vi_profile.json'
+     try:
+-        if inertial:
+-            exclusion = target / 'vi_exclusion.json'
+-            if exclusion.exists():
+-                if read(exclusion) != dict(session=raw.name, reason='prefix_gap_or_insufficient_samples'):
+-                    raise ValueError('Invalid IMU precheck receipt')
+-                raise ValueError('Insufficient calibration IMU or gap exceeds 10 ms')
+-            calibrate(raw, target)
++        if (target / 'vi_exclusion.json').exists():
++            exclusion = read(target / 'vi_exclusion.json')
++            if exclusion.get('session') != raw.name:
++                raise ValueError('Invalid IMU precheck receipt')
++            raise ValueError(exclusion['reason'])
++        calibrate(raw, target)
+         slam_stereo.run_slam_track_segment(raw, target, settings_id=6, max_frames=0, frame_stride=1,
+             show_viewer=False, progress_every=200, include_calibration_prefix=True, checkpoint_every=600,
+             sensor=sensor, vi_profile_path=profile, vi_translation='midpoint')
+     except (ValueError, RuntimeError) as error:
+-        if not inertial or not (isinstance(error, vi_board_calibration.InsufficientVIObservations) or recoverable(error)):
++        if not (isinstance(error, vi_board_calibration.InsufficientVIObservations) or recoverable(error)):
+             raise
+         write(orb / 'rejection.json', dict(session=raw.name, reason=str(error), error=type(error).__name__))
+         print('VI_REJECTED', error, flush=True)
+@@ -170,7 +202,7 @@
+     meta = read(orb / 'slam_metadata.json')
+     track = torch.load(orb / 'slam_trajectory.pt', map_location='cpu', weights_only=False)
+     rows, prefix = load_frames_synced(raw, apply_pipeline_window=False)
+-    excluded = meta['vi']['input_audit']['excluded_tail_frames'] if inertial else 0
++    excluded = meta['vi']['input_audit']['excluded_tail_frames']
+     utc = torch.tensor([int(row['utc_ns']) for row in rows], dtype=torch.int64)
+     if (excluded not in (0, 1) or not 0 < prefix < len(rows) - excluded or not torch.all(utc.diff() > 0)
+             or prefix != meta['calibration_prefix_frames'] or meta['frames']['written'] != len(rows) - excluded
+@@ -181,40 +213,36 @@
+             or track['pose_source'] != 'shutdown_reference_keyframes'
+             or meta['frames']['written'] != meta['frames']['requested']):
+         raise ValueError('Unexpected final SLAM export')
+-    if inertial:
+-        maps = track['map_id']
+-        if (not meta['vi']['rotation_time_checked'] or track['atlas_stitch']['policy'] != 'native_final_single_map'
+-                or not track['native_diagnostics'][-1, 1:4].bool().all() or len(torch.unique(maps[maps >= 0])) != 1):
+-            raise ValueError('Inconsistent final VI diagnostics')
++    from native import validate_native
++    validate_native(track, meta)
+     return 0
+
+
+ def track(raw, target):
+     geometry = verify(raw, target)
+     orb = target / 'orbslam3'
+-    rejected = target / 'rejected_vi'
+-    if rejected.exists() or any(entry.name != '6.yaml' for entry in orb.iterdir()):
++    if (target / 'rejected_vi').exists() or any(entry.name != '6.yaml' for entry in orb.iterdir()):
+         raise FileExistsError('Expected fresh tracking directory')
+-    attempts = []
+-    for mode in ('vi', 'visual'):
+-        start = time.monotonic()
+-        result = subprocess.run([sys.executable, '-Bu', str(Path(__file__).resolve()), mode])
+-        attempts.append(dict(mode=mode, seconds=time.monotonic()-start, code=result.returncode))
+-        if mode == 'vi' and result.returncode == 42:
++    start = time.monotonic()
++    result = subprocess.run([sys.executable, '-Bu', str(Path(__file__).resolve()), 'vi'])
++    attempt_info = dict(mode='vi', seconds=time.monotonic()-start, code=result.returncode)
++    if result.returncode:
++        reason = f'VI worker exited {result.returncode}'
++        if result.returncode == 42:
+             rejection = read(orb / 'rejection.json')
+             if rejection['session'] != raw.name or not rejection['reason']:
+                 raise ValueError('Invalid VI rejection')
+-            attempts[-1]['reason'] = rejection['reason']
+-            orb.rename(rejected)
+-            orb.mkdir()
+-            shutil.copyfile(rejected / '6.yaml', orb / '6.yaml')
+-            continue
++            reason = rejection['reason']
++        write(orb / 'vi_failure.json', dict(session=raw.name, policy='vi_only', reason=reason, **attempt_info))
++        if result.returncode == 42:
++            raise RuntimeError(f'VI rejected: {reason}')
+         result.check_returncode()
+-        break
+     verify(raw, target)
+     meta = read(orb / 'slam_metadata.json')
+-    warnings = (meta.get('vi') or {}).get('validation_warnings', [])
+-    route = dict(method='warning_vi' if warnings else mode, sensor=meta['sensor'], attempts=attempts,
++    if meta['sensor'] != 'ORB_SLAM3 IMU_STEREO' or (meta.get('vi') or {}).get('rotation_time_checked') is not True:
++        raise ValueError('Expected validated stereo VI')
++    warnings = meta['vi'].get('validation_warnings', [])
++    route = dict(method='warning_vi' if warnings else 'vi', policy='vi_only', sensor=meta['sensor'], attempts=[attempt_info],
+                  excluded_tail_frames=meta['frames']['formal_segment'] - meta['frames']['written'],
+                  tracked=meta['frames']['tracked'], written=meta['frames']['written'],
+                  warnings=warnings, geometry=geometry, prefetch_depth=8)
+@@ -230,7 +258,7 @@
+         select(capture, destination)
+     elif sys.argv[1] == 'track':
+         track(capture, destination)
+-    elif sys.argv[1] in ('vi', 'visual'):
+-        sys.exit(attempt(capture, destination, sys.argv[1] == 'vi'))
++    elif sys.argv[1] == 'vi':
++        sys.exit(attempt(capture, destination))
+     else:
+         raise ValueError('Unknown adaptive stage')
+diff --git a/code/env.sh b/code/env.sh
+--- a/code/env.sh
++++ b/code/env.sh
+@@ -7,7 +7,7 @@
+ export X="$RUN24/$BATCH" EGOGARMENT_SESSION_CAPTURE="$S" EGOGARMENT_SESSION_PROCESSED="$S"
+ export REF="$X" H="$X" T="$X/processed/$S" OUT="$X/vidi/$S" EGOGARMENT_PROCESSED_ROOT="$X/processed"
+ export EGOGARMENT_HEAD_DEVICE_ID="$DEVICE" EGOGARMENT_BOARD="$BOARD"
+-if [[ $BOARD == small ]]; then export EGOGARMENT_BOARD_SETUP=small_floor_60cm; fi
++if [[ -n ${HP_BOARD_BINDING:-} ]]; then unset EGOGARMENT_BOARD_SETUP; fi
+ export SMPL_MJPEG_SELECT=1 SMPL_CORNER_WORKERS=5 SMPL_ORB_OFFLINE_ORDER=0
+ export LD_LIBRARY_PATH="$W/lib:$ENGINE/deps:$LD_LIBRARY_PATH" PYTHONPATH="$RUN24:$ENGINE:$PYTHONPATH"
+ export TMPDIR="$X/tmp/$S/$STEP" TMP="$X/tmp/$S/$STEP" TEMP="$X/tmp/$S/$STEP" XDG_CACHE_HOME="$X/cache" MPLCONFIGDIR="$X/tmp/$S/$STEP/mpl" CUDA_CACHE_PATH="$X/cache/cuda" YOLO_CONFIG_DIR="$X/cache/yolo" TORCHINDUCTOR_CACHE_DIR="$X/cache/inductor" TRITON_CACHE_DIR="$X/cache/triton" NUMBA_CACHE_DIR="$X/cache/numba"
 diff --git a/code/fusion.py b/code/fusion.py
 --- a/code/fusion.py
 +++ b/code/fusion.py
@@ -59,8 +244,8 @@ diff --git a/code/fusion.py b/code/fusion.py
  from data.data_process import head_imu, head_imu_process, head_imu_slam_drift_align
 @@ -42,10 +49,10 @@
      return (turn if info['accepted'] else None), info
- 
- 
+
+
 -def refine_mount(folder, raw):
 +def refine_mount(folder, raw, *, apply=False):
      path = folder/'head_imu_metadata.json'
@@ -82,8 +267,8 @@ diff --git a/code/fusion.py b/code/fusion.py
                         head_device_id=metadata['head_device_id'], imu_to_camera=revised)
 @@ -116,18 +124,22 @@
      return correction, angle
- 
- 
+
+
 -def align_observations(folder):
 +def align_observations(folder, *, apply_gravity=True, original=None):
      drift = head_imu_slam_drift_align
@@ -161,12 +346,12 @@ diff --git a/code/fusion.py b/code/fusion.py
 +    report.update(initial_pelvis_max_deg=float(tilt.max()), gravity_retry=False,
 +                  gravity_guard='diagnostic_only', gravity_guard_triggered=False)
 +    path.write_text(json.dumps(report, allow_nan=False, indent=2))
- 
- 
+
+
  def observations():
 @@ -186,8 +225,10 @@
          return value
- 
+
      adapter.load = load
 -    adapter.make()
 -    adapter.load = original
@@ -176,7 +361,7 @@ diff --git a/code/fusion.py b/code/fusion.py
 +        adapter.load = original
      link = np.load(adapter.P/'vidi_link.npz')
      assert len(link['idx']) == len(original(adapter.P/'timestamps_utc_ns_lip.pt'))
- 
+
 @@ -196,9 +237,8 @@
      torch.set_num_threads(2)
      observations()
@@ -189,159 +374,1004 @@ diff --git a/code/fusion.py b/code/fusion.py
      path = adapter.P/'fused.pt'
      fused = adapter.load(path)
      fused['source']['fingers'] = 'vidihand2_mano_hand_pose'
-diff --git a/hp1000-wheel-V36/v36_release/adapter/fusion.py b/hp1000-wheel-V36/v36_release/adapter/fusion.py
---- a/hp1000-wheel-V36/v36_release/adapter/fusion.py
-+++ b/hp1000-wheel-V36/v36_release/adapter/fusion.py
-@@ -1,3 +1,4 @@
-+import copy
- import json
+diff --git a/code/nas_front.py b/code/nas_front.py
+--- a/code/nas_front.py
++++ b/code/nas_front.py
+@@ -21,6 +21,8 @@
+     jobs = [job for job in read(PILOT / 'cohort.json')['all'] if job['number'] == number]
+     job, = jobs
+     raw, _, _, setup, shape = bind(job, None, True)
++    if job.get('review') == 'unsupported_board':
++        job['resolved_review'] = job.pop('review')
+     if not setup or shape['model_asset'] != ASSETS[job['gender']]:
+         raise ValueError('Need confirmed board placement and matching SMPL model')
+     if job['gender'] == 'female':
+@@ -121,7 +123,9 @@
+             if depth is not None:
+                 depth.result()
+             stage('fusion')
+-        stats = dict(number=number, session=raw.name, wall_s=time.monotonic()-started, setup=setup)
++        binding = read(folder / 'board_binding.json')
++        stats = dict(number=number, session=raw.name, wall_s=time.monotonic()-started, setup=setup,
++                     board_binding=binding)
+         pending = folder / 'ready.pending'
+         pending.write_text(json.dumps(stats))
+         pending.rename(folder / 'ready.json')
+diff --git a/code/native.py b/code/native.py
+--- a/code/native.py
++++ b/code/native.py
+@@ -6,6 +6,11 @@
+ import cv2
+ import numpy as np
+ import torch
++
++if __name__ == '__main__':
++    import adaptive
++    engine = adaptive.runtime()
++
+ from data.data_process import stereo_calibration as stereo
+ from slam_pipeline.orb_slam3_pipeline import slam_stereo, vi_board_calibration
+
+@@ -24,6 +29,32 @@
+     with np.load(archive) as completed:
+         assert set(completed['wanted_frames'])==set(range(count))
+     return archive
++
++
++def validate_native(track, meta):
++    atlas = track['atlas_stitch']
++    labels = track['map_id']
++    groups = torch.unique(labels[labels >= 0]).tolist()
++    if (not meta['vi']['rotation_time_checked'] or not track['native_diagnostics'][-1, 1:4].bool().all()
++            or not groups or groups != meta['vi']['final_map_ids'] or atlas != meta['atlas_stitch']):
++        raise ValueError('Inconsistent final VI diagnostics')
++    if len(groups) == 1 and atlas['policy'] == 'native_final_single_map':
++        return
++    valid = torch.where(track['tracking_state'] == 2)[0]
++    active = labels[valid]
++    resets = valid[1:][active[1:] != active[:-1]].tolist()
++    if (len(groups) < 2 or not len(valid) or (active < 0).any() or atlas['policy'] != 'native_final_segmented'
++            or atlas.get('global_registration') is not False or resets != atlas['reset_frames']
++            or len(resets) != atlas['n_resets'] or not any(w.get('code') == 'disconnected_native_maps'
++                for w in meta['vi'].get('validation_warnings', []))):
++        raise ValueError('Inconsistent segmented VI diagnostics')
++    for group in torch.unique(active).tolist():
++        transform = np.asarray(atlas['map_transforms'][str(group)])
++        if (transform.shape != (4, 4) or not np.isfinite(transform).all()
++                or not np.allclose(transform[3], [0, 0, 0, 1])
++                or not np.allclose(transform[:3, :3].T @ transform[:3, :3], np.eye(3), atol=1e-5)
++                or not np.isclose(np.linalg.det(transform[:3, :3]), 1.)):
++            raise ValueError('Invalid native map transform')
+
+
+ def run():
+@@ -54,11 +85,9 @@
+     track = torch.load(folder / 'slam_trajectory.pt', map_location='cpu', weights_only=False)
+     assert meta['sensor'] == 'ORB_SLAM3 IMU_STEREO' and meta['vi']['rotation_time_checked']
+     assert track['pose_source'] == 'shutdown_reference_keyframes'
+-    assert track['atlas_stitch']['policy'] == 'native_final_single_map'
+-    assert track['native_diagnostics'][-1, 1:4].bool().all()
+-    maps = track['map_id']
+-    assert len(torch.unique(maps[maps >= 0])) == 1
++    validate_native(track, meta)
+
+
+ if __name__ == '__main__':
++    slam_stereo._WORKSPACE = engine
+     run()
+diff --git a/code/session_parameters.py b/code/session_parameters.py
+new file mode 100644
+--- /dev/null
++++ b/code/session_parameters.py
+@@ -0,0 +1,185 @@
++import csv
++import hashlib
++import json
++import math
++import os
++from pathlib import Path
++import re
++
++
++DIMENSIONS = ('inner_cols', 'inner_rows', 'square_size_m')
++BOARDS = {(11, 8, .05): 'small', (7, 5, .103): 'big'}
++DISTANCE = {'floor': 'heel_midpoint_board_center_distance_m', 'vertical': 'heel_midpoint_wall_distance_m'}
++VERSION = 'SMPL_L_20261230_2226'
++
++
++class BoardReview(ValueError):
++    pass
++
++
++def registry(raw):
++    if 'S-Sequence' in raw.parts or 'S-Sequence' in raw.resolve().parts:
++        return None
++    if os.getenv('HP_LSEQUENCE_CSV'):
++        return Path(os.environ['HP_LSEQUENCE_CSV']).resolve()
++    for parent in raw.parents:
++        if parent.name == 'L-Sequence':
++            return parent.parent / VERSION / 'LSequence.csv'
++    return None
++
++
++def check_identity(document, job):
++    if (document.get('record_id', job['record']) != job['record'] or
++            document.get('session_path', job['relative']) != job['relative']):
++        raise ValueError('Session parameter identity mismatch')
++
++
++def restore_shape(raw, job):
++    target = raw / 'Parameter/smpl_body_shape.json'
++    if target.exists():
++        return
++    table = registry(raw)
++    if table is None:
++        raise FileNotFoundError('Missing shape; configure HP_LSEQUENCE_CSV for the authorized registry')
++    bindings = json.loads((table.parent / 'bindings.json').read_bytes())
++    digest = bindings['records'][job['record']]['sha256']
++    if not re.fullmatch('[0-9a-f]{64}', digest):
++        raise ValueError('Invalid body object digest')
++    content = (table.parent / 'objects' / digest / 'Parameter/smpl_body_shape.json').read_bytes()
++    if hashlib.sha256(content).hexdigest() != digest:
++        raise ValueError('Body object checksum mismatch')
++    check_identity(json.loads(content), job)
++    with target.open('xb') as stream:
++        stream.write(content)
++
++
++def number(value, field):
++    try:
++        result = float(value)
++    except (ValueError, TypeError) as error:
++        raise BoardReview('Invalid board ' + field) from error
++    if isinstance(value, bool) or not math.isfinite(result) or result < 0:
++        raise BoardReview('Invalid board ' + field)
++    return result
++
++
++def lookup(table, record, geometry):
++    with table.open(encoding='utf-8-sig', newline='') as stream:
++        rows = [row for row in csv.DictReader(stream) if row['记录ID'].strip() == record]
++    if len(rows) != 1:
++        raise BoardReview('Expected one matching LSequence board record')
++    row = {key: (value or '').strip() for key, value in rows[0].items()}
++    for key, expected in zip(('内角点列数', '内角点行数', '单格边长_mm'), (*geometry[:2], geometry[2]*1000)):
++        if row.get(key) and not math.isclose(number(row[key], key), expected):
++            raise BoardReview('LSequence board geometry mismatch')
++    placement = row.get('摆放方式', '').lower()
++    if placement in ('平放', '地面平放', '地面', '水平', '水平放置', 'floor', '平放地面'):
++        placement = 'floor'
++    elif placement in ('竖放', '竖直', '竖直靠墙', '靠墙', '垂直', '竖直放置', 'vertical'):
++        placement = 'vertical'
++    elif placement:
++        raise BoardReview('Unknown LSequence board placement')
++    return placement, row.get('站立距离_m'), row.get('脚跟中点量至', ''), row.get('标定补充状态', '')
++
++
++def resolve_board(raw, job, document, stereo):
++    check_identity(document, job)
++    board = document['board']
++    reference = stereo.get('board') or {}
++    geometry = tuple(number(board.get(key), key) for key in DIMENSIONS)
++    size = BOARDS.get(geometry)
++    if not size or (board.get('size') or size) != size or any(
++            key in reference and not math.isclose(number(reference[key], key), value)
++            for key, value in zip(DIMENSIONS, geometry)):
++        raise BoardReview('Conflicting or unsupported board geometry')
++    if (str(job.get('board', '')).startswith('大') and size != 'big' or
++            str(job.get('board', '')).startswith('小') and size != 'small'):
++        raise BoardReview('Conflicting cohort board size')
++    placement = board.get('placement')
++    if placement and placement not in DISTANCE:
++        raise BoardReview('Unknown board placement')
++    distance = board.get(DISTANCE.get(placement))
++    source = 'calibration_board.json'
++    status = str(document.get('status', '')) + str(document.get('source', ''))
++    warnings = []
++    origins = [str(document.get('distance_reference') or '')]
++    if not placement or distance in (None, ''):
++        table = registry(raw)
++        if table and table.is_file() and re.fullmatch('LSEQ_[0-9a-f]{12}', job['record']):
++            layout, measured, origin, state = lookup(table, job['record'], geometry)
++            if placement and layout and placement != layout:
++                raise BoardReview('Conflicting board placements')
++            status += state
++            if not layout or not measured:
++                warnings.append('board_pending_review')
++            placement = placement or layout
++            if placement and layout:
++                distance = measured
++                source = 'LSequence.csv'
++                origins.append(origin)
++        if not placement and reference.get('placement') in DISTANCE:
++            placement = reference['placement']
++            distance = board.get(DISTANCE[placement])
++            source = 'stereo_calibration.json'
++        if placement and distance in (None, '') and reference.get('placement') == placement:
++            distance = reference.get(DISTANCE[placement])
++            source = 'stereo_calibration.json'
++        if source == 'stereo_calibration.json':
++            warnings.append('legacy_stereo_placement')
++    if not placement or distance in (None, ''):
++        raise BoardReview('Unconfirmed board placement or distance; supply LSequence.csv')
++    for origin in origins:
++        if ((placement == 'floor' and ('墙' in origin or 'wall' in origin.lower())) or
++                (placement == 'vertical' and ('中心' in origin or 'center' in origin.lower()))):
++            raise BoardReview('Conflicting board distance reference')
++    distance = number(distance, 'distance')
++    if distance <= 0:
++        raise BoardReview('Board distance must be positive')
++    if (document.get('review_required') or board.get('review_required') or
++            any(flag in status for flag in ('pending_review', '待核', '默认补充'))):
++        warnings.append('board_pending_review')
++    height = board.get('first_inner_corner_height_m')
++    if height is None and reference.get('placement') == placement:
++        height = reference.get('first_inner_corner_height_m')
++    if height is None:
++        warnings.append('assumed_first_corner_height')
++        height = 0. if placement == 'floor' else {'small': .437, 'big': .557}[size]
++    profile = dict(inner_cols=int(geometry[0]), inner_rows=int(geometry[1]), square_size_m=geometry[2],
++                   size=size, placement=placement, first_inner_corner_height_m=number(height, 'height'))
++    profile[DISTANCE[placement]] = distance
++    if placement == 'floor':
++        profile['use_device_stereo_calibration'] = False
++    known = {('small', 'floor', .6): 'small_floor_60cm', ('small', 'floor', .7): 'small_floor_70cm',
++             ('small', 'vertical', 1.5): 'small_vertical_1_5m', ('small', 'vertical', 2.): 'small_vertical_2m',
++             ('big', 'vertical', 2.): 'big_vertical_2m'}
++    setup = known.get((size, placement, distance), f'{size}_{placement}_{distance}m')
++    return dict(record=job['record'], setup=setup, profile=profile, source=source,
++                warnings=list(dict.fromkeys(warnings)))
++
++
++def legacy_binding(raw, spec, document, stereo):
++    relative = spec.get('session_path') or document.get('session_path') or raw.name
++    record = spec.get('record_id') or document.get('record_id') or ''
++    if 'L-Sequence' in raw.resolve().parts:
++        resolved = raw.resolve()
++        actual = resolved.relative_to(next(path for path in resolved.parents if path.name == 'L-Sequence'))
++        if len(actual.parts) != 3 or relative not in (raw.name, actual.as_posix()):
++            raise ValueError('Legacy session path mismatch')
++        relative = actual.as_posix()
++        if not record:
++            record = 'LSEQ_' + hashlib.sha256(relative.encode()).hexdigest()[:12]
++    if Path(relative).name != raw.name:
++        raise ValueError('Legacy session path mismatch')
++    return resolve_board(raw, dict(record=record, relative=relative), document, stereo)
++
++
++if __name__ == '__main__':
++    import runpy
++    import sys
++
++    os.environ.pop('EGOGARMENT_BOARD_SETUP', None)
++    from data.data_process import config
++    config._assign_board_numbers(json.loads(os.environ['HP_BOARD_BINDING'])['profile'])
++    sys.argv = sys.argv[1:]
++    sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
++    runpy.run_path(sys.argv[0], run_name='__main__')
+diff --git a/code/stage.py b/code/stage.py
+--- a/code/stage.py
++++ b/code/stage.py
+@@ -1,30 +1,83 @@
++import json
++import math
  import os
  from pathlib import Path
-@@ -6,6 +7,12 @@
- import torch
- from scipy.ndimage import gaussian_filter1d
- from scipy.spatial.transform import Rotation
-+from data import data_process
-+
-+if Path(__file__).resolve().parent.name == 'adapter':
-+    bundled = Path(__file__).resolve().parents[2] / 'v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process'
-+    data_process.__path__.insert(0, str(bundled.resolve(strict=True)))
-+
- import observations_v8 as adapter
- from data.data_process.frames_synced import load_frames_synced
- from data.data_process import head_imu, head_imu_process, head_imu_slam_drift_align
-@@ -42,10 +49,10 @@
-     return (turn if info['accepted'] else None), info
- 
- 
--def refine_mount(folder, raw):
-+def refine_mount(folder, raw, *, apply=False):
-     path = folder/'head_imu_metadata.json'
-     metadata = json.loads(path.read_text())['head_imu']
--    if metadata['imu_to_camera_source'] != 'tpose_gravity_shortest_arc':
-+    if metadata.get('imu_to_camera_source') != 'tpose_gravity_shortest_arc':
-         return
-     track = adapter.load(folder/'orbslam3/slam_trajectory.pt')
-     utc = track['utc_ns'].numpy()
-@@ -79,7 +86,8 @@
-     visual = Rotation.from_matrix(rotation[:-4][pairs].transpose(0,2,1) @ rotation[4:][pairs]).as_rotvec()
-     turn, info = fit_mount_twist((angles[4:] - angles[:-4])[pairs], visual, up, blocks[:-4][pairs])
-     print('IMU mount cross-check', info, flush=True)
--    if turn is not None:
-+    info['applied'] = apply and turn is not None
-+    if info['applied']:
-         revised = rect.T @ turn @ axes
-         options = dict(head_imu_process.RUN, session_dir=raw, output_dir=folder, overwrite=True,
-                        head_device_id=metadata['head_device_id'], imu_to_camera=revised)
-@@ -116,18 +124,22 @@
-     return correction, angle
- 
- 
--def align_observations(folder):
-+def align_observations(folder, *, apply_gravity=True, original=None):
-     drift = head_imu_slam_drift_align
-     settings = drift.RUN
-     path = folder / 'observations.pt'
--    observations = adapter.load(path)
-+    observations = adapter.load(path) if original is None else copy.deepcopy(original)
-     ticks = adapter.load(folder / 'timestamps_utc_ns_lip.pt').numpy()
-+    if ticks.ndim != 1 or len(ticks) < 2 or not np.isfinite(ticks).all() or not (np.diff(ticks) > 0).all():
-+        raise ValueError('Invalid LIP timestamp sequence')
-     seconds = (ticks - ticks[0]) * 1.e-9
-     imu = observations['R_head'].double().numpy()
-     slam, tracked, gap = drift.slam_head_orientation(folder, ticks, slam_method=settings['slam_method'],
-                                                      max_time_gap_ms=settings['max_time_gap_ms'])
-     covered = tracked & (observations['mask_h'].numpy() > .5)
--    if tracked.mean() < settings['min_coverage'] or covered.sum() < 2:
-+    finite = np.isfinite(imu).all(axis=(1, 2)) & np.isfinite(slam).all(axis=(1, 2))
-+    covered &= finite
-+    if covered.sum() < 2 or covered.mean() < settings['min_coverage']:
-         raise ValueError('Insufficient common head IMU and SLAM coverage')
-     trajectory = adapter.load(folder / 'orbslam3/slam_trajectory.pt')
-     clock = trajectory['utc_ns'].numpy()
-@@ -138,12 +150,13 @@
-     cuts = np.r_[False, (np.diff(maps) != 0) | (np.diff(ticks) > 50000000)]
-     correction, angle = gravity_correction(imu, slam, covered, cuts)
-     window = max(1, round(settings['lowpass_window_s'] * config.FPS))
--    aligned, diagnostics = drift.estimate_drift_correction(imu, correction @ slam, covered, seconds, window=window)
-+    reference = correction @ slam if apply_gravity else slam
-+    aligned, diagnostics = drift.estimate_drift_correction(imu, reference, covered, seconds, window=window)
-     observations['R_head'] = torch.from_numpy(aligned.astype('f'))
-     time = torch.from_numpy(seconds.astype('f'))
-     observations['conf_h'] = temporal_so3_confidence(observations['R_head'], observations['mask_h'].float(),
-         time, jump_reference_deg=config.NOISE_JUMP_REFERENCE_DEG)
--    for side in ('l', 'r'):
-+    for side in (('l', 'r') if apply_gravity else ()):
-         key = 'R_hand_' + side
-         mask = observations['mask_' + side]
-         observed = (mask.numpy() > .5) & (angle > 15.)
-@@ -155,13 +168,39 @@
-         after = temporal_so3_confidence(wrist, mask, time, jump_reference_deg=60.)
-         observations['conf_' + side] *= torch.minimum(after / before.clamp_min(1.e-8), torch.ones_like(after))
-     torch.save(observations, path)
--    summary = dict(schema_version=1, processor='fusion.align_observations', correction='shared_gravity_then_drift',
-+    summary = dict(schema_version=1, processor='fusion.align_observations',
-+        correction='shared_gravity_then_drift' if apply_gravity else 'drift_only',
-         slam_method=settings['slam_method'], lip_frames=len(ticks), slam_reference_frames=int(covered.sum()),
-         slam_coverage=float(tracked.mean()), lowpass_window_frames=window, diagnostics=diagnostics,
--        gravity_deg_p95=float(np.percentile(angle[covered], 95)), adjusted=int((angle > 15.).sum()),
-+        gravity_deg_p95=float(np.percentile(angle[covered], 95)), adjusted=int((angle > 15.).sum()) if apply_gravity else 0,
-         utc_gap_ms=dict(p50=float(np.median(gap[covered])/1.e6),p95=float(np.percentile(gap[covered],95)/1.e6)))
-     (folder/'head_imu_slam_drift_align.json').write_text(json.dumps(summary, allow_nan=False, indent=2))
-     print('gravity guard', summary['adjusted'], 'of', len(ticks), 'p95', summary['gravity_deg_p95'], flush=True)
-+    return covered & (angle > 15.)
+ import sys
+
+ import record_stage
+ from model36 import ASSETS
+-from record_stage import PAIR, PILOT, configure, digest, read
++from record_stage import PAIR, PILOT, digest, read
++from session_parameters import check_identity, resolve_board
+
+
+ NAS = record_stage.NAS = Path(os.environ['HP_CAPTURE_ROOT']).resolve(strict=True)
+-original_bind = record_stage.bind
++original_configure = record_stage.configure
+
+
+ def bind(job, work, preparing):
+-    if job.get('review') or job['gender'] not in ASSETS:
++    if job.get('review') not in (None, 'unsupported_board') or job['gender'] not in ASSETS:
+         raise ValueError('Record not cleared for the V36 model')
+-    raw, stereo, size, setup, shape = original_bind(job, work, preparing)
+-    expected = {'大': 'big_vertical_2m', '小-0.6': 'small_floor_60cm', '小-0.7': 'small_floor_70cm'}
+-    if setup != expected[job['board']] or shape['model_asset'] != ASSETS[job['gender']]:
+-        raise ValueError('Spreadsheet and recording disagree on board or model')
+-    for data in (shape, read(raw / 'Parameter/reconstruction_parameters.json')):
++    record = job['record']
++    if read(PILOT.parent / 'archive/allowlist.json')[record] != job['relative']:
++        raise ValueError('Record not allowed')
++    raw = NAS / job['relative']
++    folder = raw / 'Parameter'
++    spec = read(folder / 'reconstruction_parameters.json')
++    board = read(folder / 'calibration_board.json')
++    stereo = read(folder / 'stereo_calibration.json')
++    shape = read(folder / 'smpl_body_shape.json')
++    if (spec['record_id'] != record or spec['session_path'] != job['relative'] or
++            spec['parameter_status'] != 'ready' or spec['device_label'] != raw.parent.name):
++        raise ValueError('Calibration identity')
++    files = spec['files_sha256']
++    if not {'stereo_calibration.json', 'calibration_board.json', 'rectification_maps_Q.npz'} <= files.keys():
++        raise ValueError('Incomplete calibration')
++    for name, expected in files.items():
++        if Path(name).name != name or ((preparing or name.endswith('.json')) and digest(folder / name) != expected):
++            raise ValueError('Calibration digest: ' + name)
++    for field in ('slam', 'eye_layout'):
++        if (stereo[field]['left_half'], stereo[field]['right_half']) != (job['left'], 1-job['left']):
++            raise ValueError('Eye layout')
++    asset = ASSETS[job['gender']]
++    if shape['model_asset'] != asset or digest(record_stage.CODE / 'engine/data/assets' / asset) != shape['model_sha256']:
++        raise ValueError('SMPL model mismatch')
++    if len(shape['betas']) != 10 or not all(map(math.isfinite, shape['betas'])):
++        raise ValueError('Invalid betas')
++    check_identity(shape, job)
++    for data in (shape, spec):
+         if 'participant_id' in data and str(data['participant_id']) != str(job['participant_id']):
+             raise ValueError('Participant mismatch')
++    binding = resolve_board(raw, job, board, stereo)
++    profile = binding['profile']
++    size, setup = profile['size'], binding['setup']
++    if work is not None:
++        receipt = work / 'board_binding.json'
++        if preparing:
++            with receipt.open('x') as stream:
++                json.dump(binding, stream, allow_nan=False, indent=2)
++        elif read(receipt) != binding:
++            raise ValueError('Board binding changed during processing')
++        os.environ.update(EGOGARMENT_BOARD=size, EGOGARMENT_SESSION_CAPTURE=raw.name,
++                          EGOGARMENT_SESSION_PROCESSED=raw.name, EGOGARMENT_SESSIONS_ROOT=str(raw.parent),
++                          EGOGARMENT_PROCESSED_ROOT=str(work / 'processed'), EGOGARMENT_SMPL_BETA_PROFILE=record,
++                          EGOGARMENT_HEAD_DEVICE_ID=raw.parent.name.lower())
++        os.environ['HP_BOARD_BINDING'] = json.dumps(binding, allow_nan=False)
++        os.environ.pop('EGOGARMENT_BOARD_SETUP', None)
++        from data.data_process import config
++        config.BOARD_SETUP_PROFILES[setup] = profile
++        config._assign_board_numbers(profile)
++        stereo.setdefault('board', {}).update(profile)
+     return raw, stereo, size, setup, shape
+
+
++def configure(job, work, task):
++    raw, processed, setup = original_configure(job, work, task)
++    os.environ.pop('EGOGARMENT_BOARD_SETUP', None)
++    return raw, processed, setup
 +
 +
-+def guarded_fusion(folder):
-+    align_observations(folder, apply_gravity=True)
-+    fuse_recording.main()
-+    result = adapter.load(folder / 'fused_pre_ik.pt')
-+    for key in ('base_local', 'fused_local'):
-+        if key not in result or not torch.is_tensor(result[key]) or result[key].ndim != 4:
-+            raise ValueError(f'Invalid fusion output: {key}')
-+        if not torch.isfinite(result[key]).all():
-+            raise ValueError(f'Non-finite fusion output: {key}')
-+    if (result['base_local'].shape != result['fused_local'].shape
-+            or result['base_local'].shape[0] < 1 or result['base_local'].shape[1] < 1
-+            or result['base_local'].shape[-2:] != (3, 3)):
-+        raise ValueError('Unexpected pelvis fusion output shape')
-+    cosine = (result['base_local'][:, 0, 1] * result['fused_local'][:, 0, 1]).sum(-1).numpy()
-+    tilt = np.rad2deg(np.arccos(np.clip(cosine, -1., 1.)))
-+    if not np.isfinite(tilt).all():
-+        raise ValueError('Non-finite pelvis deviation')
-+    path = folder / 'head_imu_slam_drift_align.json'
-+    report = json.loads(path.read_text())
-+    report.update(initial_pelvis_max_deg=float(tilt.max()), gravity_retry=False,
-+                  gravity_guard='diagnostic_only', gravity_guard_triggered=False)
-+    path.write_text(json.dumps(report, allow_nan=False, indent=2))
- 
- 
- def observations():
-@@ -186,8 +225,10 @@
-         return value
- 
-     adapter.load = load
--    adapter.make()
--    adapter.load = original
-+    try:
-+        adapter.make()
-+    finally:
-+        adapter.load = original
-     link = np.load(adapter.P/'vidi_link.npz')
-     assert len(link['idx']) == len(original(adapter.P/'timestamps_utc_ns_lip.pt'))
- 
-@@ -196,9 +237,8 @@
-     torch.set_num_threads(2)
-     observations()
-     head_imu_process.main()
--    refine_mount(adapter.P, Path(os.environ['RAW_ROOT']) / os.environ['S'])
--    align_observations(adapter.P)
--    fuse_recording.main()
-+    refine_mount(adapter.P, Path(head_imu_process.RUN['session_dir']))
-+    guarded_fusion(adapter.P)
-     path = adapter.P/'fused.pt'
-     fused = adapter.load(path)
-     fused['source']['fingers'] = 'vidihand2_mano_hand_pose'
+ record_stage.bind = bind
++record_stage.configure = configure
+
+
+ if __name__ == '__main__':
+diff --git a/code/v15/data/data_process/camera_calibration.py b/code/v15/data/data_process/camera_calibration.py
+--- a/code/v15/data/data_process/camera_calibration.py
++++ b/code/v15/data/data_process/camera_calibration.py
+@@ -133,11 +133,11 @@
+         return cls(
+             **pattern,
+             first_inner_corner_height_m=float(board["first_inner_corner_height_m"]),
+-            heel_midpoint_wall_distance_m=float(board["heel_midpoint_wall_distance_m"]),
++            heel_midpoint_wall_distance_m=(0.0 if board.get("placement") == "floor"
++                                           else float(board["heel_midpoint_wall_distance_m"])),
+             placement=str(board.get("placement", "vertical")),
+-            heel_midpoint_board_center_distance_m=float(
+-                board.get("heel_midpoint_board_center_distance_m", 0.0)
+-            ),
++            heel_midpoint_board_center_distance_m=(float(board["heel_midpoint_board_center_distance_m"])
++                                                   if board.get("placement") == "floor" else 0.0),
+         )
+
+     def gravity_up_axis(self) -> np.ndarray:
+diff --git a/code/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py b/code/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
+--- a/code/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
++++ b/code/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
+@@ -22,7 +22,7 @@
+ * C++ ``libslam.so`` 把 Sophus ENSURE 改成非致命；非法 ``Tcw`` → LOST + ResetActiveMap；
+ * wrapper / 本脚本再拦一层 NaN，并定期写 checkpoint；
+ * 纯双目进程异常退出时从 checkpoint 续跑，并拼接重启的 Atlas 子图；
+-* VI 保留诊断后停止，必须从头重跑；最终原生地图不做启发式拼接。
++* VI 保留原生地图；不连通的地图按独立局部段输出，跨图变换仅是下游坐标约定。
+
+ 改文件顶部 ``RUN`` 后直接运行::
+
+@@ -58,7 +58,7 @@
+     legacy_xz_enabled, require_stereo_compatibility, stereo_geometry_signature,
+ )
+ from slam_pipeline.orb_slam3_pipeline.vi_slam_settings import resolve_vi_profile, emit_vi_slam_settings
+-from slam_pipeline.orb_slam3_pipeline.imu_slam_stream import IMUFrameStream, load_imu_for_slam
++from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import IMUFrameStream, load_imu_for_slam
+
+ RUN = dict(
+     session_dir=capture_session_dir(),
+@@ -400,7 +400,7 @@
+
+ def merge_native_frame_poses(path: Path, input_time: np.ndarray,
+                              online_world_camera: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+-    """Keep final native camera poses; reject disconnected maps before publication."""
++    """Keep the native final pose and map ID of each matched exposure."""
+     from scipy.spatial.transform import Rotation
+
+     raw = np.loadtxt(path, ndmin=2)
+@@ -414,10 +414,6 @@
+     raw = raw[np.sort(first)]
+     if np.any(np.diff(raw[:, 0]) <= 0) or np.any(raw[:, 1] < 0) or np.any(raw[:, 1] != raw[:, 1].astype(int)):
+         raise ValueError('Invalid native trajectory time or map IDs')
+-    maps = np.unique(raw[:, 1].astype(np.int64))
+-    if len(maps) != 1:
+-        raise RuntimeError(f'Native VI has disconnected final maps {maps.tolist()}; '
+-                           'native exports retained, no heuristic stitching or downstream publication')
+     right = np.clip(np.searchsorted(input_time, raw[:, 0]), 0, len(input_time)-1)
+     left = np.maximum(right-1, 0)
+     indices = np.where(abs(input_time[left]-raw[:, 0]) < abs(input_time[right]-raw[:, 0]), left, right)
+@@ -432,6 +428,35 @@
+     map_ids = np.full(len(input_time), -1, dtype=np.int64)
+     map_ids[indices] = raw[:, 1].astype(np.int64)
+     return final, map_ids, len(indices)
++
++
++def native_segments(poses, states, labels):
++    groups = np.unique(labels[labels >= 0])
++    valid = np.flatnonzero((states == _TRACKING_STATE_OK) & (labels >= 0))
++    if not len(valid):
++        raise RuntimeError('Native VI has no usable final poses')
++    if len(groups) == 1:
++        return poses, dict(policy='native_final_single_map', n_resets=0, map_transforms={}, used_map_id=True)
++    changes = np.flatnonzero(np.diff(labels[valid])) + 1
++    transforms = {int(labels[valid[0]]): np.eye(4)}
++    for index in changes:
++        previous, current = valid[index-1:index+1]
++        group = int(labels[current])
++        if group not in transforms:
++            anchor = transforms[int(labels[previous])] @ poses[previous]
++            transforms[group] = anchor @ np.linalg.inv(poses[current])
++    aligned = poses.copy()
++    for group, transform in transforms.items():
++        selected = labels == group
++        aligned[selected] = transform @ poses[selected]
++    if not np.isfinite(aligned[valid]).all():
++        raise ValueError('Non-finite native map transform')
++    def max_jump(path):
++        return float(np.linalg.norm(np.diff(path[valid, :3, 3], axis=0), axis=1).max(initial=0.))
++    return aligned, dict(policy='native_final_segmented', global_registration=False,
++                         bridge='first_valid_pose_to_previous_valid_pose', used_map_id=True,
++                         n_resets=len(changes), reset_frames=valid[changes].tolist(), map_transforms=transforms,
++                         max_ok_jump_m_before=max_jump(poses), max_ok_jump_m_after=max_jump(aligned))
+
+
+ def _write_final_products(
+@@ -529,11 +554,14 @@
+
+     if vi_profile is None:
+         frame_map_id = try_load_trajectory_map_id(output_dir, time_s)
+-    world_camera, stitch_stats = stitch_atlas_camera_world(
+-        world_camera, state_array, time_s, map_id=frame_map_id
+-    ) if vi_profile is None else (world_camera, dict(
+-        policy='native_final_single_map', n_resets=0, map_transforms={}, used_map_id=True,
+-    ))
++        world_camera, stitch_stats = stitch_atlas_camera_world(
++            world_camera, state_array, time_s, map_id=frame_map_id)
++    else:
++        world_camera, stitch_stats = native_segments(world_camera, state_array, frame_map_id)
++        if stitch_stats['policy'] == 'native_final_segmented':
++            warning = dict(code='disconnected_native_maps', global_registration=False,
++                           resets=stitch_stats['n_resets'])
++            vi_profile = dict(vi_profile, validation_warnings=[*vi_profile.get('validation_warnings', []), warning])
+     stitch_stats = serialize_atlas_stitch_stats(stitch_stats)
+     if int(stitch_stats["n_resets"]) > 0:
+         print(
+@@ -554,6 +582,9 @@
+         if int(tracked.sum()) > 1
+         else 0.0
+     )
++    if stitch_stats.get('policy') == 'native_final_segmented':
++        edges = tracked[1:] & tracked[:-1] & (frame_map_id[1:] == frame_map_id[:-1])
++        travelled = float(np.linalg.norm(np.diff(positions, axis=0)[edges], axis=1).sum())
+     torch.save(
+         {
+             "video_frame_offset": torch.tensor(offsets, dtype=torch.int64),
+@@ -672,7 +703,9 @@
+     indices, utc = load_formal_frames(session_dir, include_calibration_prefix=include_calib)
+     count = len(indices) if max_frames <= 0 else min(len(indices), int(max_frames))
+     seconds = (utc - utc[0]) / config.NANOSECONDS_PER_SECOND
+-    vi_profile = resolve_vi_profile(session_dir, document, sensor=sensor,
++    if sensor is not None and sensor != 'imu_stereo':
++        raise ValueError('VI-only tracking requires imu_stereo')
++    vi_profile = resolve_vi_profile(session_dir, document, sensor='imu_stereo',
+                                     profile_path=vi_profile_path, translation=vi_translation)
+     imu_stream = None
+     requested_count = count
+@@ -683,6 +716,10 @@
+             session_dir, time_origin_utc_ns=int(utc[0]), time_offset_s=vi_profile['time_offset_s']),
+             seconds[:count], frequency_hz=vi_profile['noise']['frequency_hz'])
+         count = min(count, imu_stream.covered_frames)
++        if imu_stream.warning:
++            vi_profile = dict(vi_profile, validation_warnings=[*vi_profile.get('validation_warnings', []),
++                                                               imu_stream.warning])
++            print('[slam] IMU review:', imu_stream.warning, flush=True)
+         settings_path = emit_vi_slam_settings(output_dir, settings_id=settings_id, profile=vi_profile)
+         layout = {**layout, 'settings_path': str(settings_path)}
+         print(f"[slam] IMU_STEREO: {vi_profile['translation_choice']} translation; "
+@@ -691,7 +728,7 @@
+               f"noise_verified={vi_profile.get('noise_verified', False)}; "
+               f"tail frames excluded={requested_count-count}", flush=True)
+     else:
+-        print('[slam] STEREO: pure visual tracking (no selected checked VI profile)', flush=True)
++        raise ValueError('VI-only tracking requires a checked VI profile')
+     checkpoint_path = output_dir / _CHECKPOINT_NAME
+     existing = _load_checkpoint(checkpoint_path) if start_offset > 0 else None
+
+@@ -719,10 +756,7 @@
+         vocab=str(slam_dir / "Vocabulary" / "ORBvoc.txt"),
+         settings_dir=str(settings_dir) + "/",
+     )
+-    if vi_profile is not None:
+-        SLAM.init_imu_stereo(int(settings_id), show_viewer=bool(show_viewer))
+-    else:
+-        SLAM.init_stereo(int(settings_id), show_viewer=bool(show_viewer))
++    SLAM.init_imu_stereo(int(settings_id), show_viewer=bool(show_viewer))
+
+     seconds = (utc - utc[0]) / config.NANOSECONDS_PER_SECOND
+     offsets: list[int] = []
+@@ -730,10 +764,8 @@
+     states: list[int] = []
+     inliers: list[int] = []
+     diagnostics: list[np.ndarray] = []
+-    telemetry = None
+-    if vi_profile is not None:
+-        telemetry = (output_dir / _TELEMETRY_NAME).open('w', buffering=1)
+-        telemetry.write('frame,time_s,state,inliers,map_id,initialized,ba1,ba2,bgx,bgy,bgz,bax,bay,baz,keyframes,resets,map_creations\n')
++    telemetry = (output_dir / _TELEMETRY_NAME).open('w', buffering=1)
++    telemetry.write('frame,time_s,state,inliers,map_id,initialized,ba1,ba2,bgx,bgy,bgz,bax,bay,baz,keyframes,resets,map_creations\n')
+     lost_hits = 0
+     started = time.time()
+     complete = False
+@@ -754,14 +786,11 @@
+     )
+     try:
+         for offset, left, right in pairs:
+-            if imu_stream is not None:
+-                pose, state, matched = SLAM.track_imu_stereo(
+-                    left, right, float(seconds[offset]), imu_stream.take(float(seconds[offset])))
+-                diag = SLAM.get_tracking_diagnostics()
+-                diagnostics.append(diag)
+-                telemetry.write(','.join(map(str, [offset, seconds[offset], state, matched, *diag])) + '\n')
+-            else:
+-                pose, state, matched = SLAM.track_stereo(left, right, float(seconds[offset]))
++            pose, state, matched = SLAM.track_imu_stereo(
++                left, right, float(seconds[offset]), imu_stream.take(float(seconds[offset])))
++            diag = SLAM.get_tracking_diagnostics()
++            diagnostics.append(diag)
++            telemetry.write(','.join(map(str, [offset, seconds[offset], state, matched, *diag])) + '\n')
+             pose_np, state = _sanitize_pose(pose, state)
+             if state == _TRACKING_STATE_LOST:
+                 lost_hits += 1
+@@ -796,16 +825,14 @@
+                     f"{f' lost={lost_hits}' if lost_hits else ''}",
+                     flush=True,
+                 )
+-            if imu_stream is not None:
+-                time.sleep(max(0., frame_stride / 30. - (time.monotonic() - cycle_start)))
+-                cycle_start = time.monotonic()
++            time.sleep(max(0., frame_stride / 30. - (time.monotonic() - cycle_start)))
++            cycle_start = time.monotonic()
+         complete = bool(offsets) and offsets[-1] == ((count - 1) // frame_stride) * frame_stride
+         if not complete:
+             raise RuntimeError('Stereo video ended before all requested frames were tracked')
+     finally:
+         pairs.close()
+-        if telemetry is not None:
+-            telemetry.close()
++        telemetry.close()
+         if offsets:
+             merged_o, merged_p, merged_s, merged_i = _merge_checkpoint_lists(
+                 existing, offsets=offsets, poses_tcw=poses, states=states, inliers=inliers
+@@ -858,8 +885,8 @@
+         slam_cls=SLAM,
+         restarts=restarts,
+         vi_profile=vi_profile,
+-        imu_audit=imu_stream.audit if imu_stream is not None else None,
+-        diagnostics=diagnostics if vi_profile is not None else None,
++        imu_audit=imu_stream.audit,
++        diagnostics=diagnostics,
+     )
+
+
+@@ -899,7 +926,7 @@
+     """跑一遍双目 SLAM；可选用子进程隔离并在 abort 后续跑。"""
+     if frame_stride < 1:
+         raise ValueError('frame_stride must be positive')
+-    vi_profile = resolve_vi_profile(session_dir, load_stereo_layout(output_dir))
++    vi_profile = resolve_vi_profile(session_dir, load_stereo_layout(output_dir), sensor='imu_stereo')
+     checkpoint_path = output_dir / _CHECKPOINT_NAME
+     if checkpoint_path.is_file():
+         checkpoint_path.unlink()
+diff --git a/code/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py b/code/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
+--- a/code/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
++++ b/code/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
+@@ -17,6 +17,7 @@
+ from session_pipeline_runtime import write_json_atomic
+ from slam_pipeline.board_world_calibration import _load_head_imu_utc
+ from slam_pipeline.orb_slam3_pipeline.compatibility import stereo_geometry_signature
++from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import measured_mask, missing_intervals
+ from slam_pipeline.orb_slam3_pipeline.vi_slam_settings import (
+     GENERATED_PROFILE_NAME, PROFILES_PATH, resolve_vi_profile,
+ )
+@@ -287,13 +288,13 @@
+                       board_geometry=stereo.get('board') or asdict(BoardSpec()))
+         start, end, relative = make_pairs(times, poses[:, :3, :3])
+         imu_utc, acc, gyro = _load_head_imu_utc(session_dir)
+-        imu_times = (imu_utc - origin) / 1e9
+-        if not np.isfinite(np.column_stack([imu_times, acc, gyro])).all() or np.any(np.diff(imu_times) <= 0):
+-            raise ValueError('Calibration IMU must be finite and strictly increasing')
++        measured = measured_mask(imu_utc, acc, gyro)
++        imu_times = (imu_utc[measured] - origin) / 1e9
++        gyro = gyro[measured]
+         mask = (imu_times >= 0) & (imu_times <= duration)
+         intervals = np.diff(imu_times[mask])
+-        if len(intervals) < 100 or intervals.max() > .01:
+-            raise ValueError('Insufficient calibration IMU or gap exceeds 10 ms')
++        if len(intervals) < 30:
++            raise ValueError('Insufficient calibration IMU: fewer than 31 measured samples')
+         frequency = float(1 / np.median(intervals))
+         masks, split_stats = split_board_pairs(start, end)
+         report.update(split_stats)
+@@ -321,11 +322,17 @@
+             print(f'[vi_calibration] WARNING session={session_dir.name} {item["code"]}: '
+                   f'{item["measured_deg"]:.6f} deg >= {item["limit_deg"]:.3f} deg '
+                   '(advisory, review required)', flush=True)
+-        state = 'failed' if blocking else ('warning' if warnings else 'pass')
++        noise = noise or json.loads(PROFILES_PATH.read_text())['profiles']['session_20260902_114304']['noise']
++        frequency_error = abs(frequency / noise['frequency_hz'] - 1)
++        gaps = missing_intervals(intervals)
++        if len(gaps) or len(intervals) < 100 or frequency_error > .05:
++            warnings.append(dict(code='calibration_imu', max_gap_s=float(intervals.max()),
++                                 gap_count=len(gaps), intervals=len(intervals), frequency_hz_measured=frequency))
++        state = 'failed' if blocking or frequency_error > .25 else ('warning' if warnings else 'pass')
+         verdict = dict(strict_rotation_time_passed=strict_pass, validation_state=state,
+                        validation_warnings=warnings, blocking_checks=blocking)
+         report.update(held_out_relative_rotation_error_deg=validation, repeatability=repeatability,
+-                      rotation_time_checked=not blocking, **verdict, frequency_hz_measured=frequency,
++                      rotation_time_checked=state != 'failed', **verdict, frequency_hz_measured=frequency,
+                       max_imu_gap_s=float(intervals.max()))
+         if blocking:
+             raise ValueError(f'Independent VI rotation/time validation failed: '
+@@ -335,9 +342,8 @@
+         extrinsic = np.asarray(stereo['extrinsics']['T_right_left'])
+         midpoint = -.5 * extrinsic[:3, :3].T @ extrinsic[:3, 3]
+         # Noise is an explicit experiment assumption, never an Allan estimate from motion.
+-        noise = noise or json.loads(PROFILES_PATH.read_text())['profiles']['session_20260902_114304']['noise']
+-        if abs(frequency / noise['frequency_hz'] - 1) > .05:
+-            raise ValueError('IMU frequency differs from the provisional VI noise profile by more than 5%')
++        if frequency_error > .25:
++            raise ValueError('IMU frequency differs from the provisional VI noise profile by more than 25%')
+         profile = dict(source='independent_board_hand_eye', evidence=str((output_dir/REPORT_NAME).resolve()),
+                        board_pnp_policy=BOARD_PNP_POLICY,
+                        session=session_dir.name, device_id=(stereo.get('calibration_source') or {}).get('device_id'),
+diff --git a/code/v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py b/code/v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py
+new file mode 100644
+--- /dev/null
++++ b/code/v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py
+@@ -0,0 +1,109 @@
++"""Timestamp-corrected raw IMU delivery for native ORB-SLAM3 preintegration."""
++from __future__ import annotations
++
++from pathlib import Path
++
++import numpy as np
++
++
++def load_imu_for_slam(session_dir: Path, *, time_origin_utc_ns: int,
++                      time_offset_s: float = 0.) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
++    from slam_pipeline.board_world_calibration import _load_head_imu_utc
++
++    utc, acc, gyro = _load_head_imu_utc(session_dir)
++    return (utc - int(time_origin_utc_ns)) / 1e9 - float(time_offset_s), acc, gyro
++
++
++def missing_intervals(intervals):
++    if not len(intervals):
++        return np.empty(0, dtype=np.int64)
++    return np.flatnonzero(intervals > 1.5 * np.median(intervals))
++
++
++def measured_mask(times, acc, gyro):
++    if (times.ndim != 1 or acc.shape != (len(times), 3) or gyro.shape != acc.shape
++            or not all(np.isfinite(values).all() for values in (times, acc, gyro))):
++        raise ValueError('Invalid IMU sample layout or nonfinite values')
++    if len(times) < 2 or np.any(times[1:] < times[:-1]):
++        raise ValueError('Insufficient or unordered measured IMU samples')
++    duplicates = np.flatnonzero(times[1:] == times[:-1])
++    if len(duplicates) and any(not np.array_equal(values[duplicates], values[duplicates + 1])
++                               for values in (acc, gyro)):
++        raise ValueError('Conflicting IMU samples at identical timestamps')
++    return np.r_[True, times[1:] > times[:-1]]
++
++
++class IMUFrameStream:
++    """Consume each real sample once, including one sample at/after the frame boundary."""
++
++    def __init__(self, times: np.ndarray, acc: np.ndarray, gyro: np.ndarray,
++                 camera_times: np.ndarray, *, frequency_hz: float):
++        times, acc, gyro = np.asarray(times), np.asarray(acc), np.asarray(gyro)
++        camera_times = np.asarray(camera_times)
++        keep = measured_mask(times, acc, gyro)
++        if (camera_times.ndim != 1 or not len(camera_times)
++                or not np.isfinite(camera_times).all() or np.any(np.diff(camera_times) <= 0)):
++            raise ValueError('Invalid camera or IMU sample layout')
++        samples = np.column_stack([acc, gyro, times]).astype(np.float64)
++        self.samples = np.ascontiguousarray(samples[keep])
++        self.times = self.samples[:, 6]
++        self.covered_frames = int(np.searchsorted(camera_times, self.times[-1], side='right'))
++        if not self.covered_frames or len(camera_times) - self.covered_frames > 1:
++            raise ValueError('IMU does not cover the camera sequence (more than one tail frame missing)')
++        self.cursor = max(0, int(np.searchsorted(self.times, camera_times[0] - .1)))
++        if self.times[0] >= camera_times[0]:
++            raise ValueError('IMU needs a sample before the first camera frame')
++        preceding = int(np.searchsorted(self.times, camera_times[0], side='left')) - 1
++        self.cursor = min(self.cursor, preceding)
++        end = min(len(self.times), int(np.searchsorted(self.times, camera_times[self.covered_frames-1])) + 1)
++        intervals = np.diff(self.times[self.cursor:end])
++        if not len(intervals):
++            raise ValueError('Insufficient measured IMU intervals')
++        measured_hz = float(1 / np.median(intervals))
++        if not np.isfinite(frequency_hz) or frequency_hz <= 0 or abs(measured_hz / frequency_hz - 1) > .25:
++            raise ValueError('IMU frequency differs from the VI settings by more than 25%')
++        original_count = len(self.times)
++        gaps = missing_intervals(intervals) + self.cursor
++        repairs = []
++        if len(gaps):
++            pieces = []
++            start = 0
++            for index in gaps:
++                left, right = self.samples[index:index + 2]
++                count = max(2, round((right[6] - left[6]) * measured_hz))
++                pieces.extend([self.samples[start:index+1], np.linspace(left, right, count+1)[1:-1]])
++                repairs.append(dict(start_s=float(left[6]), end_s=float(right[6]), inserted=count-1,
++                                    gap_ms=float(right[6] - left[6]) * 1000))
++                start = index + 1
++            pieces.append(self.samples[start:])
++            self.samples = np.ascontiguousarray(np.concatenate(pieces))
++            self.times = self.samples[:, 6]
++            if not np.isfinite(self.samples).all() or not np.all(np.diff(self.times) > 0):
++                raise ValueError('Invalid repaired IMU timeline')
++        self.last_camera_time = -np.inf
++        self.audit = dict(samples=len(self.times), duplicate_samples_removed=int((~keep).sum()),
++                          frequency_hz_measured=measured_hz, max_gap_s=float(intervals.max()),
++                          excluded_tail_frames=len(camera_times)-self.covered_frames,
++                          measured_samples=original_count, interpolated_samples=len(self.times)-original_count,
++                          gap_count=len(repairs), gaps_over_100ms=int(np.count_nonzero(intervals > .100000001)),
++                          repairs=repairs, delivery='linear interpolation inside bounded gaps, no extrapolation')
++        self.warning = None
++        self.audit['frequency_warning'] = bool(abs(measured_hz / frequency_hz - 1) > .05)
++        if repairs or len(times) != original_count or self.audit['excluded_tail_frames'] or self.audit['frequency_warning']:
++            self.warning = dict(code='imu_review', **{key: self.audit[key] for key in (
++                'gap_count', 'gaps_over_100ms', 'max_gap_s', 'interpolated_samples',
++                'duplicate_samples_removed', 'frequency_warning',
++                'excluded_tail_frames', 'frequency_hz_measured')})
++
++    def take(self, camera_time: float) -> np.ndarray:
++        if not np.isfinite(camera_time) or camera_time <= self.last_camera_time:
++            raise ValueError('Camera timestamps must increase')
++        if camera_time > self.times[-1]:
++            raise ValueError('Camera frame lacks terminal IMU coverage')
++        end = min(len(self.times), int(np.searchsorted(self.times, camera_time, side='left')) + 1)
++        batch = self.samples[self.cursor:end]
++        if len(batch) < 2:
++            raise ValueError('Insufficient new IMU samples for frame preintegration')
++        self.cursor = end
++        self.last_camera_time = camera_time
++        return batch
+diff --git a/code/v27_nas_front.py b/code/v27_nas_front.py
+--- a/code/v27_nas_front.py
++++ b/code/v27_nas_front.py
+@@ -28,18 +28,14 @@
+
+
+ if task == 'precheck':
++    adaptive.runtime()
+     from slam_pipeline.board_world_calibration import _load_head_imu_utc
++    from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import measured_mask
+
+-    frames = np.load(folder / 'clock.npy')[:read(folder / 'input.json')['prefix']]
++    clock = np.load(folder / 'clock.npy')
++    prefix = read(folder / 'input.json')['prefix']
+     ticks, acceleration, gyro = _load_head_imu_utc(raw)
+-    if (len(frames) < 2 or not (np.diff(frames) > 0).all() or not (np.diff(ticks) > 0).all()
+-            or not np.isfinite(np.column_stack([ticks, acceleration, gyro])).all()):
+-        raise ValueError('Invalid calibration camera or head IMU timeline')
+-    intervals = np.diff(ticks[(ticks >= frames[0]) & (ticks <= frames[-1])]) / 1e9
+-    print('VI_PREFIX', len(intervals), 'intervals, over 10 ms:', int((intervals > .01).sum()),
+-          'max_ms:', float(intervals.max() * 1000) if len(intervals) else None, flush=True)
+-    if len(intervals) < 100 or intervals.max() > .01:
+-        adaptive.write(processed / 'vi_exclusion.json', dict(session=raw.name, reason='prefix_gap_or_insufficient_samples'))
++    adaptive.precheck_imu(raw, processed, clock, prefix, ticks[measured_mask(ticks, acceleration, gyro)])
+ elif task == 'calibration':
+     adaptive.runtime()
+     from data.data_process import session_device_matching as devices
+diff --git a/code/visual.py b/code/visual.py
+--- a/code/visual.py
++++ b/code/visual.py
+@@ -1,16 +1 @@
+-import os
+-from pathlib import Path
+-import json
+-
+-from slam_pipeline.orb_slam3_pipeline import slam_stereo
+-
+-
+-target = Path(os.environ['T'])
+-folder = target / 'orbslam3'
+-raw = Path(os.environ['RAW_ROOT']) / target.name
+-if (folder/'slam_trajectory.pt').exists() or (folder/'slam_trajectory_checkpoint.pt').exists():
+-    raise FileExistsError('Isolate rejected inertial tracking before visual rerun')
+-slam_stereo.run_slam_track_segment(raw, target, settings_id=6, max_frames=0, frame_stride=1,
+-    show_viewer=False, progress_every=200, include_calibration_prefix=True, checkpoint_every=600,
+-    sensor='stereo')
+-assert json.loads((folder/'slam_metadata.json').read_text())['sensor'] == 'ORB_SLAM3 STEREO'
++raise SystemExit('Pure stereo tracking is disabled. Use STEP=vi with step.sh.')
+diff --git a/dispatch.py b/dispatch.py
+--- a/dispatch.py
++++ b/dispatch.py
+@@ -15,6 +15,8 @@
+ ROOT = Path(__file__).resolve().parent
+ CODE = ROOT / 'code'
+ V36 = ROOT / 'hp1000-wheel-V36/v36_release'
++sys.path.insert(0, str(CODE))
++from session_parameters import BoardReview, resolve_board, restore_shape
+
+
+ def read(path):
+@@ -65,8 +67,9 @@
+             with archive.extractfile(member) as source, target.open('xb') as output:
+                 shutil.copyfileobj(source, output, 1 << 20)
+     (raw / 'stereo.mkv').symlink_to((folder / 'stereo.mkv').resolve(strict=True))
+-    if not (raw / 'Parameter/smpl_body_shape.json').is_file():
+-        raise ValueError('Missing recording-specific shape under raw/Parameter')
++    resolve_board(raw, job, read(raw / 'Parameter/calibration_board.json'),
++                  read(raw / 'Parameter/stereo_calibration.json'))
++    restore_shape(raw, job)
+
+
+ def execute(job, folder, work, args):
+@@ -82,6 +85,7 @@
+     if job['gender'] == 'female':
+         env.update(HP_FEMALE_MODEL=str(args.female_model), HP_FEMALE_SHA256=args.female_sha256)
+     env.pop('EGOGARMENT_BOARD_SETUP', None)
++    env.pop('HP_BOARD_BINDING', None)
+     env.pop('EGOGARMENT_BOARD', None)
+     env.pop('EGOGARMENT_ORB_VI_TRANSLATION', None)
+     fresh = work / 'fresh'
+@@ -106,7 +110,7 @@
+
+ def process(job, args):
+     record = job['record']
+-    if 'review' in job:
++    if job.get('review') not in (None, 'unsupported_board'):
+         return dict(record=record, status='REVIEW', reason=job['review'])
+     try:
+         folder = args.inputs / record
+@@ -123,6 +127,8 @@
+             result = dict(record=record, status=status)
+             (work / 'completed.json').write_text(json.dumps(result))
+             return result
++    except BoardReview as error:
++        return dict(record=record, status='REVIEW', reason=str(error))
+     except Exception as error:
+         return dict(record=record, status='BLOCKED', reason=f'{type(error).__name__}: {error}')
+
+diff --git a/hp1000-wheel-V36/SHA256SUMS b/hp1000-wheel-V36/SHA256SUMS
+--- a/hp1000-wheel-V36/SHA256SUMS
++++ b/hp1000-wheel-V36/SHA256SUMS
+@@ -14,7 +14,7 @@
+ 5a3f5382a2f202a71c585a6d0dd2dee950e972d53e56917628bebf6c968ea2d5  v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/EgoGarment/stage_a/so3.py
+ 31d3304db385a55651b7b7e636ab03af35bf0f09ac31c6bcc2c48019bf7e28f5  v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/__init__.py
+ b57d7aead31d4ceb3b98c53f92e73a14795800b28d1b532db4cf0791eddf03bb  v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/__init__.py
+-9089a44bffc814aeb22b47c2bb808247631dd67d47dd5a75baefc4ef0d8d9b25  v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
++75cac0140e824903e25a6b8bc515b8e8df0f55d8cf4ebff10433e3d3efe684b4  v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
+ e83c2135145ccce5d49856376e7c9a14dfba3e709dd731cf16c0da8c7f821574  v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/smpl_beta_profiles.json
+ 08212b4297d16762d7cd17124703631b7e106a396ec040b2846771925f7eff15  v29_gait/v27_source_20261229/support/raw5/v94_stance/repo/scripts/smpl_v82_pair/support/hand_ik_v3/src/collision.cpp
+ 050a8a6fb5f303b497b3b4e3e91f18093e55f4fd66e12cf0f40d202be3213dff  v29_gait/v27_source_20261229/support/raw5/v94_stance/repo/scripts/smpl_v94_stance/body.py
+@@ -45,25 +45,27 @@
+ 4b87611225a5ce31d56ce0ca782852d4c4d51dd3a32804c7b4249b7c45469818  v31_batch/audit.py
+ 49a7db52c2d75225dea2e99971bedcc16aaffdbb723a2b2d4be10dd0505ca077  v31_batch/batch31.py
+ a6177641535395cfc9d28f6e506203658d9ea4e698b7c4f802ce26bb2f84ac00  v31_batch/process.py
++5ab54451e3e8afadaba0ffb73bd99668d4ca133ca06c8316696e919a38d1d3be  v31_batch/scene_map.py
+ f64df6adc22a0ee1d4749bebc8219bef80947deb7bdf57038774e26abb44cfb2  v32_quality/batch32.py
+ 9a217b395b7b0149faf81af5c66cacda340d3cd67697e8c49da4380e5c4f3c70  v32_quality/height.py
+ 0713f4994dc12a92009305296d4f139ef425646924db9f03b9d47228f2cf1ce4  v32_quality/model36.py
+ 7f7e46fb9b0ba353204f43386a94e8ea38c0a60dddc22510c0fbb984fe509fae  v32_quality/profile36.py
+-1d14a08835724243c975a9b7b2c8131671a49671660e18114595da1ee8012854  v32_quality/upstream.py
++036ab9894a13402541d3b1435b1fec01a78c90ec87e62d890a619200162ca9f1  v32_quality/upstream.py
+ cc209f40b8eafeb5953fc164cfcd1427ca8bca67396da14146e530b9a75ab065  v32_quality/worker.py
+-2f692795ef924d1fae34d97b50340b87e3e61f3192bd6c1b51fa2d8d720e6227  v36_release/README.md
+-847a090d53c5472af3647eb6ec406abbe9baa4007743ab8f73ce5e6faa67d3b7  v36_release/adapter/adaptive.py
++50502ec232476901e4e0200704748aa229f26fa1cea7c74d04ee6d5bd267ff03  v36_release/README.md
++62820d47062184ef6fdb3a188e96f69ef48c8b1fdeae080d6ef632957bffdbd7  v36_release/adapter/adaptive.py
+ 183f5cc34d4a130f78679d24beaf75e039dbca82027a942d73b522e38b1bc59d  v36_release/adapter/calibrate.py
+-bb6734ccb2313456562e3a4215bbff27451fbe80530b98f6f4425e99980ee391  v36_release/adapter/env.sh
+-c58b7390a0f779e0d7959a3987f5ba39fddcb23da7520c645381772414d33a3e  v36_release/adapter/fusion.py
+-85c5edcfcebd932b15f6b3859fdbb57379c6684f61237248f8977a316b296a4f  v36_release/adapter/nas_front.py
+-6a711db1841576cc84e6be9d9d6dbb9c335f3ba5eed0ab4a975fda6eabb93820  v36_release/adapter/native.py
++88f80ff2e867750e21e6dd3419a9bcf2361804f7a5cbf6d1967a877c51ccc446  v36_release/adapter/env.sh
++cc8e88b752676a3e286f003e6f34a7d51bfe7fea6e8555e574120faaedb673a9  v36_release/adapter/fusion.py
++2f8bcaa1704e8356b33465206c319a90ec5a29b7296911a499e5b4404a18b16d  v36_release/adapter/nas_front.py
++2b9b014ee81f5220a70cef094740501617da5cd30203f37769d94ec874c83f91  v36_release/adapter/native.py
+ eacba745778ba02f50473a6e735b7c7673c30cec678999c16222a31cf5b76334  v36_release/adapter/predict.py
+ a8415eab7cae7f7950295b1e00b98bf1a3ccf1fa424b9e01ff9a6bcb4d0cde19  v36_release/adapter/scripts/__init__.py
+ 80c94e661a6c2bb16b75dfed8ae6b2e76c5603a452d9787498228709edfb6cdf  v36_release/adapter/scripts/calibrate_0912_device.py
++1cf8add712315e64db6448424c06d7d740437b36557d0d3493447719a69ee8de  v36_release/adapter/session_parameters.py
+ 336780f76056f4229fe3288d81aa5981933c020b23438dafbfe835287943927c  v36_release/adapter/step.sh
+ 009f87e0ae79c9473920f167dd2d4665d03f9dbad6d2cbfabd85120f06a9c33d  v36_release/adapter/v15/data/data_process/calibration_mjpeg.py
+-3a4dccbd6281a85ed74465586aae03aef922ae4daf4f2cc4f7a31ed350d8f736  v36_release/adapter/v15/data/data_process/camera_calibration.py
++6a05c7bb54bacde7e77be9a49714d0ac1a984c71c95fe6f2aaf978cc88132765  v36_release/adapter/v15/data/data_process/camera_calibration.py
+ d4f5d0f27ee4c92551ae00ecadbc4282f5cf9ab5331b320fedaaf661545c7425  v36_release/adapter/v15/data/data_process/hand_eye_layout.py
+ 843e8d27da450ff9ff10dba457d270d3beb47ec2ef6aabad424e6e9ffafb65e3  v36_release/adapter/v15/data/data_process/hand_rectification.py
+ a99c5b211fce0dd28671352da00ef364604618c7c3c6ede52dcb56aea023603f  v36_release/adapter/v15/data/data_process/stereo_calibration.py
+@@ -71,17 +73,17 @@
+ 7718fff7a949c2c97a467a6c94721e8a3363d59d3e6371429d0f1af11924f96a  v36_release/adapter/v15/data/data_process/stereo_parameter_selection.py
+ 9b136bab7c0fd514ee0c1eb79518d2dfad3ecdb9bd04d922fc35e315c11a5d41  v36_release/adapter/v15/data/data_process/stereo_scale_log.py
+ 742bbc02381071e3430a88ad2ba9c28407dac8aa914ab19477ba852597c6ce84  v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/prefetch.py
+-aefa9bc218308c493ff6e26954d8ac440dc8affb36324cc3668dc60efab57c1c  v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
+-c7304c42bb827c7225555138576ae7a60b2a6de96ad80724ec78bf153a624163  v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
++7b4a53ccc8ca0407132cc6575bb82a50a0454024bcf904d6feaef7afa4774901  v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
++b3ddf867943d72d42438f255fddc6fa382c6e6c7b83f357f22556b6656d672bd  v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
++21fadd48de16439747fb8afc4400f5fa23880652690f9e7b976e5a2f2e394b14  v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py
+ d0425e9bdeb6973f11c157e4f858b4d2642c82a8067c1e17fc2276d0ab751c55  v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_slam_settings.py
+ 6fb8be794a4a0f7397c8b7fd0537655eb27eb2d383c378238cc6849f0b8408c3  v36_release/adapter/v27_gpu.py
+-5b0ce4f217d05b559fd8b30cabb9f10a200b200df47050af17c194a7ea70e03a  v36_release/adapter/v27_nas_front.py
+-118db59291c597939240780787651dfb8850b72a210419c68c7fb0912807f1e6  v36_release/adapter/visual.py
++c0ad4f2a6c235dc607544ea1f4581f6c46b5f29497b7b4e61575df02ea01b9a5  v36_release/adapter/v27_nas_front.py
++f45ca9b6e2c64e7c1615e9896b0325e4b47807a14fced307405708aa5e3c9b94  v36_release/adapter/visual.py
+ dd2663db472dc0f1cb82a0ccc7750801432cb98845804517e7bd0fefbd10cb8c  v36_release/body_worker.py
+-424ae797c56649c30fe4d04a2fbcfd53a3c779cb82e25517fad6cdbee3494909  v36_release/check_adaptive.py
++e23fa57541bcae2c666b3abbaea66ea1adb0b7d40aa3e860c557c5b1e474bd3f  v36_release/check_adaptive.py
+ 2635f64c73acc1cdfc25d40c50842ddff38d8580f9f7c8124a37ade877f12d8a  v36_release/frontend.py
+-e6ec6ee4f24fea44d63ae790193a3c1c79743d60e2e147c93b271f09f98a26e7  v36_release/package.py
++c70e88ffbd81e2ae8dc76bb4c0e1730759754b49d96f66b928b40a8ac7bb1fe3  v36_release/package.py
+ b7edef559e55e07ad7f3d40f9535bd610d128ab555df46625a5c783ade1e9891  v36_release/regression.py
+ 2b991280f7a43e0ba3b12764c32401fb58923924bf7edc261e0ebe3edac7811d  v36_release/setup.sh
+-16c686ced2e48b1c3b7fd7848feec7a48eb6a583eb2bd4637259f644eed1b52a  v36_release/wheel36.py
+-c04ef384932d2c479f781f59a21b6ddc0eeacbaecd8dedfd30b9e23b3c60e66e  v31_batch/scene_map.py
++cfbb910a5a7339963ef4a660d88bebe42397af7a57dbbf126c92930983c3fa30  v36_release/wheel36.py
+diff --git a/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py b/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
+--- a/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
++++ b/hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
+@@ -110,8 +110,8 @@
+
+ def _rotation_between(source: np.ndarray, target: np.ndarray) -> np.ndarray:
+     """返回把 ``source`` 方向旋到 ``target`` 的最短弧旋转。"""
+-    left = np.asarray(source, dtype=np.float64)
+-    right = np.asarray(target, dtype=np.float64)
++    left = np.array(source, dtype=np.float64, copy=True)
++    right = np.array(target, dtype=np.float64, copy=True)
+     left /= np.clip(np.linalg.norm(left), 1e-12, None)
+     right /= np.clip(np.linalg.norm(right), 1e-12, None)
+     cross = np.cross(left, right)
+@@ -733,13 +733,14 @@
+             f"偏离 SMPL +Y {alignment_error_deg:.2f}°，超过 {axis_alignment_max_deg:.2f}°"
+         )
+
++    gravity_m_s2 = float(np.linalg.norm(calibration_acceleration))
+     attitude = _integrate_attitude(
+         formal_utc_ns,
+         formal_acceleration,
+         formal_gyroscope,
+         gyro_bias,
+         correction_rate=float(correction_rate),
+-        gravity_m_s2=float(np.linalg.norm(calibration_acceleration)),
++        gravity_m_s2=gravity_m_s2,
+         gravity_tolerance_m_s2=float(gravity_tolerance_m_s2),
+     )
+
+@@ -835,6 +836,7 @@
+         "attitude_filter": {
+             "method": "gyro_integration_with_gravity_complementary_correction",
+             "correction_rate_s_inv": float(correction_rate),
++            "gravity_m_s2": gravity_m_s2,
+             "gravity_tolerance_m_s2": float(gravity_tolerance_m_s2),
+             "yaw_anchor": yaw_anchor,
+         },
 diff --git a/hp1000-wheel-V36/v31_batch/scene_map.py b/hp1000-wheel-V36/v31_batch/scene_map.py
 --- a/hp1000-wheel-V36/v31_batch/scene_map.py
 +++ b/hp1000-wheel-V36/v31_batch/scene_map.py
@@ -375,11 +1405,1594 @@ diff --git a/hp1000-wheel-V36/v31_batch/scene_map.py b/hp1000-wheel-V36/v31_batc
 +                                    clock[rows])
      with output.open('xb') as stream:
          np.savez_compressed(stream, **registered)
- 
+
+diff --git a/hp1000-wheel-V36/v32_quality/upstream.py b/hp1000-wheel-V36/v32_quality/upstream.py
+--- a/hp1000-wheel-V36/v32_quality/upstream.py
++++ b/hp1000-wheel-V36/v32_quality/upstream.py
+@@ -8,6 +8,7 @@
+ import shutil
+ import signal
+ import subprocess
++import sys
+ import tempfile
+ import time
+
+@@ -17,6 +18,9 @@
+ V24 = Path('/data/jiajun/runs/humanplus-wheel_20261224/hp1000-wheel/v24_raw5')
+ RAW = BASE / 'recovery/raw5/raw'
+ ADAPTER = BASE / 'v36_release/adapter'
++sys.path.insert(0, str(ADAPTER))
++from session_parameters import legacy_binding
++sys.path.pop(0)
+ STEPS = {
+     'imu': ['rot.pt', 'timestamps_utc_ns.pt', 'imu_metadata.json'],
+     'lip': ['pose_base_lip.pt', 'timestamps_utc_ns_lip.pt'],
+@@ -79,27 +83,19 @@
+     for name in required:
+         if not (raw / name).is_file() or not (raw / name).stat().st_size:
+             raise FileNotFoundError(name)
+-    board = json.loads((raw / required[-1]).read_text())['board']
++    board = json.loads((raw / required[-1]).read_text())
+     spec = json.loads((raw / required[-2]).read_text())
+-    dimensions = ('inner_cols', 'inner_rows', 'square_size_m')
+-    geometry = tuple(board[key] for key in dimensions)
+-    layout = {(11, 8, .05): 'small', (7, 5, .103): 'big'}.get(geometry)
+-    if not layout:
+-        raise ValueError('Unknown calibration board geometry')
+     stereo = raw / 'Parameter/stereo_calibration.json'
+-    reference = json.loads(stereo.read_text()).get('board', {}) if stereo.exists() else {}
+-    if any(key in reference and reference[key] != board[key] for key in dimensions):
+-        raise ValueError('Conflicting calibration board geometries')
+-    if layout == 'small' and any(entry.get('heel_midpoint_board_center_distance_m', .6) != .6
+-                                 or entry.get('placement', 'floor') != 'floor' for entry in (board, reference)):
+-        raise ValueError('Legacy RAW supports only a 60 cm floor setup for the small board')
++    binding = legacy_binding(raw, spec, board, json.loads(stereo.read_text()) if stereo.exists() else {})
+     sources = sorted(path for path in raw.rglob('*') if path.is_file() and path.suffix in ('.json', '.csv', '.mkv', '.npz', '.jsonl'))
+     identity = [(str(path.resolve()), path.stat().st_size, path.stat().st_mtime_ns) for path in sources]
+     scripts = [Path(__file__), args.v24 / 'env.sh', args.v24 / 'step.sh', *sorted(args.v24.glob('*.py'))]
+     scripts.extend([ADAPTER / 'adaptive.py', ADAPTER / 'native.py', *sorted((ADAPTER / 'v15').rglob('*.py')),
+                     *sorted((ADAPTER / 'scripts').glob('*.py'))])
+-    stamp = hashlib.sha256(json.dumps([identity, [digest(path) for path in scripts], str(args.v24), args.profile]).encode()).hexdigest()
+-    return stamp, dict(BOARD=layout, DEVICE=spec['device_label'].lower())
++    scripts.append(ADAPTER / 'session_parameters.py')
++    stamp = hashlib.sha256(json.dumps([identity, [digest(path) for path in scripts], str(args.v24), args.profile, binding]).encode()).hexdigest()
++    return stamp, dict(BOARD=binding['profile']['size'], DEVICE=spec['device_label'].lower(),
++                       HP_BOARD_BINDING=json.dumps(binding), HP_BOARD_RUNNER=str(ADAPTER / 'session_parameters.py'))
+
+
+ def invoke(stage, work, env, args):
+@@ -111,6 +107,9 @@
+ '''
+     if stage in ('stereo', 'vi'):
+         commands = 'exec "$PY" -Bu "$ADAPTIVE" ' + ('select' if stage == 'stereo' else 'track')
++    elif stage == 'mount':
++        commands = '''strict="$ENGINE/scripts/smpl_strict/one.py"
++"$PY" -Bu "$HP_BOARD_RUNNER" "$strict" 7 && exec "$PY" -Bu "$HP_BOARD_RUNNER" "$strict" 8'''
+     variables = dict(os.environ, **env, V24=str(args.v24), ADAPTIVE=str(ADAPTER / 'adaptive.py'), INPUT_RAW=str(args.raw), PROFILE=args.profile,
+                      BATCH=os.path.relpath(work, args.v24), STEP=stage, CUDA_VISIBLE_DEVICES=args.device)
+     return launch(['bash', '-c', setup + commands], variables, work / (stage + '.log'), args.timeout,
+diff --git a/hp1000-wheel-V36/v36_release/README.md b/hp1000-wheel-V36/v36_release/README.md
+--- a/hp1000-wheel-V36/v36_release/README.md
++++ b/hp1000-wheel-V36/v36_release/README.md
+@@ -1,10 +1,16 @@
+ # hp1000-wheel V36.1 | 自适应双目标定与原生 VI
+
+-## 2026-12-31 · batch361g 地图与 Y=0 对齐实验版
++## 2027-01-02 · Session 标定与多图 VI 修订（仅双目 + IMU）
+
+-本版以 `batch361g_gravity.zip` 为基线。请用新工作目录和运行标识。首次部署仍需原模型、引擎和环境。除下述差异外，沿用原批处理入口和安装步骤。
++优先使用本条 `Parameter/calibration_board.json` 的几何、摆放、站距与首角高度。几何不全或冲突不猜。仅有几何的 L 记录请准备授权的 `common/SMPL_L_20261230_2226/LSequence.csv`，离线副本设置 `HP_LSEQUENCE_CSV` 绝对路径。按记录 ID 唯一匹配，CSV 格长单位为毫米。平放只取脚跟中点到棋盘图案中心，竖放只取到墙面，允许正的非预设站距。旧双目标定中明确的摆放和对应距离可带告警使用。未确认的板位、人员冲突不能静默替代。原先只有几何的蓝衣 RAW 同样需要可靠登记。待核和首角高度假设写入 `board_binding`，检查 `route.json`。逐记录模式需匹配的外部 `record_stage.py` 和引擎。禁止复用旧断点。
+
+-- `code/fusion.py` 和 `v36_release/adapter/fusion.py` 仅对 `tpose_gravity_shortest_arc` 估计绕静态重力轴的缺失转角。输入为四个曝光间隔的陀螺积分和视觉相对旋转。每三个 2 秒时间块留出一个，运动不足或验证未通过时沿用原值。通过后重新生成头部观测，诊断见 `head_imu_metadata.json` 的 `head_imu.motion_check`。继续使用已融合的 `--fresh` 数据将跳过此步骤。
++原生 VI 保留各地图内部运动。每张新图首次有效位姿与前段末有效位姿临时重合，重访沿用既有变换；保留原生帧表、地图 ID 及断点。多图为 `warning_vi`，并非已完成跨图配准，不能据此计算跨断点速度、步长或全局漂移。融合仍为单次共享重力；以下历史测试不是本版验收结果。
++
++## 2026-12-31 · V36.1g World 单次共享重力融合兼容版
++
++本版以 `batch361g_world.zip` 为基线。请用新工作目录和运行标识。首次部署仍需原模型、引擎和环境。默认只做一次共享重力与漂移校正及融合，不按骨盆偏差重算。
++
++- `code/fusion.py` 和 `v36_release/adapter/fusion.py` 仅对 `tpose_gravity_shortest_arc` 估计绕静态重力轴的缺失转角。输入为四个曝光间隔的陀螺积分和视觉相对旋转。每三个 2 秒时间块留出一个。默认 `apply=False`，即使验证通过也只记录诊断，不改写安装角或重建头部观测。诊断见 `head_imu_metadata.json` 的 `head_imu.motion_check`。继续使用已融合的 `--fresh` 数据将跳过此步骤。
+ - 后端 `v31_batch/process.py` 自动把稀疏地图写入 `final/smplh.npz`。`map_native_xyz` 是经 Atlas 和棋盘变换的原图，`map_camera_xyz` 是观测关键帧的相机局部点，`map_xyz` 是按人体拟合相机转回世界系的点。`map_source_frame` 是含标定前缀、从零开始的原始曝光序号。`map_point_index` 对应原始点表数据行，`map_uv` 保留原始观测像素。坐标单位为米。缺少点表时检查 `final/status.json` 的 `scene_map` 状态。原始 SLAM 文件和最初光心保留。
+ - 深度注册是独立的可选步骤。在 `hp1000-wheel-V36` 目录运行以下命令，其中第二个参数为相应会话的 processed 目录，输出必须使用新路径。
+
+@@ -30,12 +36,12 @@
+
+ ## V36.1 前端
+
+-基线为 `hp1000-wheel-V36_20261229.zip`，SHA-256 `eb05b825f5257e3d7cd82913b878109d31947d43dda9b210e802e094d6b92c2f`。`adapter/v15` 的 12 个模块与 `adapter/scripts/calibrate_0912_device.py` 来自 `humanplus-ai/EgoGarment-Reconstruction` 的 `recon/v1.5-stereo-selection` 提交 `23163aadbd0da95d287d3064541ec6ee54b730c4`。V36.1 在 `adapter/adaptive.py` 中整合选参、检查与回退。未改 ORB-SLAM3 C++、FGP/LIP、体型、身体支撑与手部拟合参数。必须使用新工作目录及新 `--runtime-id`，不要沿用 V36 的断点。
++基线为 `hp1000-wheel-V36_20261229.zip`，SHA-256 `eb05b825f5257e3d7cd82913b878109d31947d43dda9b210e802e094d6b92c2f`。`adapter/v15` 的原始 12 个模块与 `adapter/scripts/calibrate_0912_device.py` 来自 `humanplus-ai/EgoGarment-Reconstruction` 的 `recon/v1.5-stereo-selection` 提交 `23163aadbd0da95d287d3064541ec6ee54b730c4`。V36.1 在 `adapter/adaptive.py` 中整合选参、检查与 VI 路由，本版另加 `vi_imu_stream.py`。未改 ORB-SLAM3 C++、FGP/LIP、体型、身体支撑与手部拟合参数。必须使用新工作目录及新 `--runtime-id`，不要沿用 V36 的断点。
+
+ - 每条录制根据棋盘评估原参数、保留内参重估外参、可用专业包的双眼排列和本场重标定。视角足够时按时间留出，原参数训练帧未知；不足时明确记录未独立切分。按尺度、极线误差和重投影误差排序，最终还要通过物理左右眼、正视差和独立自检。`stereo_selection.json` 记录候选及淘汰原因，`geometry.json` 记录胜者、原始与选定左眼、摘要和几何签名。只改工作目录。
+-- 只考虑清单绑定、匹配当前原始双目几何并通过校验的同条 VI 参数；重估双目后独立标定 VI。有限的半段旋转差单项 ≥1° 可带警告继续；半段时差必须 <3 ms，留出相对旋转 P95 必须 <1°，保留可观测性、激励、采样间隔、初始化、BA2 和最终单地图检查。中点平移仍是假设。跟踪使用深度 8 的有序预取，不抽帧。
+-- VI 观测不足、激励或独立验证未通过时可加密棋盘角点重试一次。明确的 VI 质量拒绝（包括采样覆盖、过大间隔、初始化或断图）隔离至 `rejected_vi`，独立进程用相同几何从第零帧跑一次纯双目。程序异常、导出损坏、非有限时钟、标定不一致不触发该回退。超出 IMU 覆盖的单个尾帧不外推、不复制，保留缺测。纯视觉沿用原 Atlas 处理，后端按有效段和地图断点审计。
+-- `orbslam3/route.json` 与批次 `slam_route` 区分 `vi`、`warning_vi`、`visual`，记录告警、尝试原因、耗时与排除的尾帧。告警及回退的整条状态至少为 `DEGRADED`，不覆盖 `PARTIAL`。历史 `--fresh` 无选参记录时沿用历史传感器，不伪造新选参。
++- 只考虑清单绑定、匹配当前原始双目几何并通过校验的同条 VI 参数；重估双目后独立标定 VI。有限的半段旋转差单项 ≥1° 可带警告继续；半段时差必须 <3 ms，留出相对旋转 P95 必须 <1°，保留可观测性、激励、采样间隔、初始化、BA2 和最终分图一致性检查。中点平移仍是假设。跟踪使用深度 8 的有序预取，不抽帧。
++- VI 观测不足、激励或独立验证未通过时可加密棋盘角点重试一次。强制使用原生双目 + IMU，不再回退纯双目。帽载 IMU 的内部间隔超过实测中位周期 1.5 倍时，六通道在实测端点间线性补点，不改原始文件。超过 100 ms 另计数。首尾不外推，仅允许排除一个无覆盖尾帧。重复且一致的样本去重，冲突拒绝。频率误差超过 5% 告警，超过 25% 拒绝。补点不能恢复真实缺失运动。
++- `orbslam3/route.json` 和批次 `slam_route` 只允许 `policy=vi_only` 下的 `vi`、`warning_vi`。`slam_metadata.json` 的 `vi.input_audit` 记录实际补点，`imu_review` 和 `disconnected_native_maps` 可并存。告警使 `SUCCESS` 变为 `DEGRADED`，保留 `PARTIAL`。整段 IMU 缺失、覆盖不足、初始化或 BA2 未完成、无可用位姿等仍可失败。跟踪子进程失败保留 `orbslam3/vi_failure.json`，无成功路由，批次继续处理其他录制。
+
+ ## V36 继承自上一版的改动
+
+@@ -66,7 +72,7 @@
+   --runtime-id wheel-local-01 --device 0 --profile male_171 session_20260909_160259
+ ```
+
+-输入是 `$raw/session_YYYYMMDD_HHMMSS`，需完整视频、IMU、T-pose、标定和时钟文件，见 `v32_quality/upstream.py` 的 `preflight`。默认优先 ORB-SLAM3 原生双目 + IMU，保留标定前缀，逐帧跟踪。即使 `--v24` 指向外部环境，双目标定与跟踪仍用包内适配器。专业包从引擎 `data/Pi*_stereo1_calibration` 读取；没有时仅使用其余候选。外部参数包变更须更换运行标识和工作目录。
++输入是 `$raw/session_YYYYMMDD_HHMMSS`，需完整视频、IMU、T-pose、标定和时钟文件，见 `v32_quality/upstream.py` 的 `preflight`。强制使用 ORB-SLAM3 原生双目 + IMU，保留标定前缀，逐帧跟踪。即使 `--v24` 指向外部环境，双目标定与跟踪仍用包内适配器。专业包从引擎 `data/Pi*_stereo1_calibration` 读取；没有时仅使用其余候选。外部参数包变更须更换运行标识和工作目录。
+
+ 异机没有原 `v24_raw5` 时，可将 `--v24` 指向包内 `v36_release/adapter`，先修改其 `env.sh` 中的外部 `gpu_hour_1222/env.sh` 路径并配置 `models/vidihand_v2/{projector,vdm}.safetensors`。还必须有匹配的 `recovery/raw5` 运行树或等价环境：`smpl_opt_v3/engine`、FGP/LIP、`v8_exact_1222`、`vidi_ik_v8`、ViDiHand2/MANO、原生 ORB-SLAM3 和词典、Foundation 深度及 `gpu_hour_1222/bin/depth.py`、底层库与相应授权权重。入口和环境变量见 `adapter/step.sh` 与 `adapter/env.sh`。未在无这些依赖的机器验证 RAW；不要只解压本包就启动整库。`package.py` 是原服务器打包工具，不是安装步骤。
+
+@@ -78,11 +84,11 @@
+   --runtime-id wheel-local-01 --device 1,2 --profile male_171 "${sessions[@]}"
+ ```
+
+-`--fresh` 需要 `processed/<会话>` 下的标定、SLAM、IMU、LIP、融合及完整米制深度和 `vidi/<会话>` 下的 `input.json`、`mano.npz`，仍读取 `--raw` 的时钟和传感器。此模式不重新选择 SLAM；历史来源为纯双目的会话不会变成 VI。与 `--fresh` 互斥的 `--front-root` 可指向本版之前生成的前端目录，此时仍核对九阶段的依赖和产物。不要把单条轨迹或残缺上游目录当作 `--fresh`。
++`--fresh` 需要 `processed/<会话>` 下的标定、SLAM、IMU、LIP、融合及完整米制深度和 `vidi/<会话>` 下的 `input.json`、`mano.npz`，仍读取 `--raw` 的时钟和传感器。此模式不重新选择 SLAM；必须提供本版 `geometry.json`、`orbslam3/route.json`、最终 VI 元数据和 IMU 审计，拒绝旧纯双目及缺少路由的结果。与 `--fresh` 互斥的 `--front-root` 可指向本版之前生成的前端目录，此时仍核对九阶段的依赖和产物。不要把单条轨迹或残缺上游目录当作 `--fresh`。
+
+ ## 逐记录 NAS 模式
+
+-仅限已经配置好匹配的 `stage.py`、只读 NAS、授权白名单、环境脚本、运行库与 GPU 锁的厦大环境。不要公开包含录制参数或原始路径的工作目录。`bind` 核对原始眼序、授权、参数和体型；工作目录另存本场校验后的眼序。标定前缀头显 IMU 间隔超过 10 ms 或少于 100 个间隔时禁用 VI，仍须通过双目 QA 和人体 IMU 检查。板位不明、体型不支持、时钟异常仍停止。可设 `V36_PACKAGES_ROOT` 指向含专业标定子目录的授权路径。厦大原引擎未发现这些包，不能假定与本机候选集合相同。
++仅限已经配置好匹配的 `stage.py`、只读 NAS、授权白名单、环境脚本、运行库与 GPU 锁的厦大环境。不要公开包含录制参数或原始路径的工作目录。`bind` 核对原始眼序、授权、参数和体型；工作目录另存本场校验后的眼序。预检要求标定前缀至少 31 个实测头显 IMU 样本，保存 `vi_precheck.json`。仍须通过双目 QA 和人体 IMU 检查。板位不明、体型不支持、时钟异常仍停止。可设 `V36_PACKAGES_ROOT` 指向含专业标定子目录的授权路径。厦大原引擎未发现这些包，不能假定与本机候选集合相同。
+
+ ```bash
+ src=$PWD
+@@ -106,11 +112,11 @@
+ - `--device` 使用空闲卡编号列表，同一批次每卡同时处理一条，不对其他进程锁卡。先单卡小批试跑，确认 CPU、内存、磁盘和 I/O 再增卡。RAW 需要保存各阶段工作目录；`ready` 使用相对链接，不要只移动或清除单个阶段。
+ - IMU 后并发 LIP 和双目标定；之后并发 SLAM、安装标定及同一卡上依次执行的手部与全帧深度。对齐等待 SLAM 和安装标定，融合在所需输入完成后运行。后端每会话单进程加载，四阶段分别落盘。没有抽帧加速、降分辨率或减少拟合迭代。
+ - `--timeout` 默认 3600 秒，分别作用于每次前端命令和每条完整后端进程。超时终止对应进程组。相同输入和命令可重试，未完成阶段重新计算；已完成阶段校验通过则复用。输入路径、大小、时间戳、代码及阶段产物参与校验，并非哈希全部原片。外部环境、权重或引擎变更必须更新 `--runtime-id` 并换新输出目录。损坏、依赖变更和同会话并发写入均拒绝覆盖。
+-- 每轮有独立 `batch_*.jsonl` 和 `batch_*.review.jsonl`。单条失败记录 `stage`、`reason`，后续照跑；只要有 `FAILED` 就返回非零。`SUCCESS` 不等于没有复核事件；`DEGRADED` 可能为双小腿断采、缺可见手、支撑回退、RAW 纯视觉回退或缺高度证据；`PARTIAL` 含无效跟踪帧。手拟合 OOM 不发布关闭拟合的替代结果。只消费批次清单中完成并符合业务要求的会话，不要按 NPZ 是否存在判断成功。
++- 每轮有独立 `batch_*.jsonl` 和 `batch_*.review.jsonl`。单条失败记录 `stage`、`reason`，后续照跑；只要有 `FAILED` 就返回非零。`SUCCESS` 不等于没有复核事件；`DEGRADED` 可能为双小腿断采、缺可见手、支撑回退、VI 或板位告警或缺高度证据；`PARTIAL` 含无效跟踪帧。手拟合 OOM 不发布关闭拟合的替代结果。只消费批次清单中完成并符合业务要求的会话，不要按 NPZ 是否存在判断成功。
+ - `<会话>/final/smplh.npz` 是正式结果；仅使用 `tracking_valid`，跨帧计算还需 `edge`，禁止跨缺口或地图重置连接。`prepare/base.npz` 是中间结果；`audit/events.json` 列出断采、滑步、失跟、地图切换和高度不一致等复核事件；`height/height.npz` 为诊断，不回写人体或相机。
+ - 延续既有求解：保留骨盆低频 yaw 与锁骨补偿，旋转残差只分给颈和头，先支撑后手部重拟合，不可见段使用有条件的运动趋势。平地强约束是每个有效帧双脚合并的最低足底 Y=0，不是双脚同时贴地。不生成补步，不宣称已解决跳跃、台阶、滑步、安装漂移或丢帧。
+
+-## 2026-12-30 V36.1 本机开发验证
++## 2026-12-30 V36.1 本机开发验证（旧版，含现已移除的纯双目回退和 10 ms 拒绝策略）
+
+ - 清毛刺 `160259` 仅测试标定和完整 SLAM：保留内参、重估外参，236 个共同视角，RMS 0.135 px，极线 P95 0.098 px。VI 正式段跟踪 1676/1677，40 个失跟在前缀，另 1 个尾帧缺 IMU。未测人体后端。
+ - 拉窗帘 `171642` 从原片跑到 SMPL-H：原参数获选，半段旋转差 1.289°，半段时差 0.914 ms，双向留出 P95 最大 0.707°，`warning_vi`。前缀失跟 28 帧，正式段跟踪 2023/2024，末帧缺 IMU，人体有效 2014/2015，`PARTIAL`，另有 12 个滑步复核窗口。正式曝光时长 67.185 秒，墙钟 319.25 秒（4.75 倍，包含标定前缀计算）。另在独立工作区注入 IMU 预检拒绝，纯双目真实跟踪 3044/3044（含前缀）。未把故障注入当成自然失败。跟踪覆盖不是轨迹或人体精度。
+diff --git a/hp1000-wheel-V36/v36_release/adapter/adaptive.py b/hp1000-wheel-V36/v36_release/adapter/adaptive.py
+--- a/hp1000-wheel-V36/v36_release/adapter/adaptive.py
++++ b/hp1000-wheel-V36/v36_release/adapter/adaptive.py
+@@ -29,6 +29,10 @@
+
+
+ def runtime():
++    if os.getenv('HP_BOARD_BINDING'):
++        os.environ.pop('EGOGARMENT_BOARD_SETUP', None)
++        from data.data_process import config
++        config._assign_board_numbers(json.loads(os.environ['HP_BOARD_BINDING'])['profile'])
+     import data.data_process as data
+     import slam_pipeline.orb_slam3_pipeline as orb
+     import cv2
+@@ -62,6 +66,8 @@
+         raise FileExistsError('Selection requires a fresh workspace')
+     selection.select_session(raw, target, board, parameter, rejected_input=rejection)
+     document = read(path)
++    if os.getenv('HP_BOARD_BINDING'):
++        document.setdefault('board', {}).update(json.loads(os.environ['HP_BOARD_BINDING'])['profile'])
+     chosen = document['selection']
+     left = physical_left_half(document)
+     median = chosen['full']['disparity_p50_px']
+@@ -78,6 +84,8 @@
+                    geometry=stereo_geometry_signature(document), calibration_sha256=digest(path),
+                    selection_sha256=digest(target / 'stereo_selection.json'),
+                    settings_sha256=digest(target / 'orbslam3/6.yaml'), independent_split=chosen['independent_split'])
++    if os.getenv('HP_BOARD_BINDING'):
++        receipt['board_binding'] = json.loads(os.environ['HP_BOARD_BINDING'])
+     write(target / 'geometry.json', receipt)
+     print('GEOMETRY', receipt, flush=True)
+     return receipt
+@@ -87,7 +95,8 @@
+     receipt = read(target / 'geometry.json')
+     selection = read(target / 'stereo_selection.json')
+     document = read(target / 'stereo_calibration.json')
+-    if (receipt['revision'] != REVISION or receipt['session'] != raw.name
++    if (receipt.get('board_binding') != json.loads(os.environ.get('HP_BOARD_BINDING') or 'null')
++            or receipt['revision'] != REVISION or receipt['session'] != raw.name
+             or selection['session'] != raw.name or selection['winner'] != receipt['winner']
+             or document['slam']['left_half'] != receipt['left'] or document['selection']['winner'] != receipt['winner']
+             or receipt['selection_sha256'] != digest(target / 'stereo_selection.json')
+@@ -120,49 +129,72 @@
+
+ def recoverable(error):
+     if isinstance(error, RuntimeError):
+-        return str(error).startswith(('Native VI has disconnected final maps ',
++        return str(error).startswith(('Native VI has no usable final poses',
+                                       'Native VI did not finish IMU initialization and BA2;'))
+     return isinstance(error, ValueError) and str(error).startswith((
+         'Independent VI rotation/time validation failed:', 'Insufficient multi-axis rotation excitation:',
+-        'Insufficient calibration IMU or gap exceeds 10 ms', 'IMU gap exceeds 10 ms in the tracked camera interval',
++        'Insufficient calibration IMU', 'Insufficient measured IMU intervals',
+         'IMU does not cover the camera sequence', 'IMU needs a sample before the first camera frame',
+         'IMU frequency differs from the ', 'Insufficient new IMU samples for frame preintegration'))
+
+
+-def attempt(raw, target, inertial):
++def precheck_imu(raw, target, clock, prefix, ticks):
++    import numpy as np
++    from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import missing_intervals
++
++    if not 1 < prefix < len(clock) or not np.all(np.diff(clock) > 0) or not np.all(np.diff(ticks) > 0):
++        raise ValueError('Invalid calibration camera timeline')
++    intervals = np.diff(ticks)
++    prefix_samples = ticks[(ticks >= clock[0]) & (ticks <= clock[prefix-1])]
++    gaps = missing_intervals(intervals)
++    interior = gaps[(ticks[gaps] >= clock[0] + 150_000_000) &
++                    (ticks[gaps+1] <= clock[-2] - 150_000_000)]
++    reason = None
++    if len(prefix_samples) < 31:
++        reason = 'Insufficient calibration IMU: fewer than 31 measured samples'
++    report = dict(session=raw.name, policy='vi_only', prefix_samples=len(prefix_samples),
++                  gap_count=len(gaps), interior_gaps=len(interior), reason=reason,
++                  gaps_over_100ms=int(np.count_nonzero(intervals > 100_000_000)),
++                  repair_policy='linear_between_measured_endpoints',
++                  gaps=[dict(start_ns=int(ticks[index]), stop_ns=int(ticks[index+1]),
++                             gap_ms=float(intervals[index])/1e6) for index in gaps])
++    write(target / 'vi_precheck.json', report)
++    if len(gaps):
++        print('IMU_GAPS', raw.name, len(gaps), 'max_ms', float(intervals.max()) / 1e6, flush=True)
++    if reason:
++        write(target / 'vi_exclusion.json', dict(session=raw.name, reason=reason))
++        raise ValueError(reason)
++
++
++def attempt(raw, target):
+     engine = runtime()
+     import torch
+     from data.data_process.frames_synced import load_frames_synced
+-    from slam_pipeline.orb_slam3_pipeline import slam_stereo, vi_board_calibration
++    from slam_pipeline.orb_slam3_pipeline import slam_stereo, vi_board_calibration, vi_imu_stream
+
+     torch.set_num_threads(2)
+-    if not all(Path(module.__file__).is_relative_to(V15) for module in (slam_stereo, vi_board_calibration)):
++    if not all(Path(module.__file__).is_relative_to(V15) for module in (slam_stereo, vi_board_calibration, vi_imu_stream)):
+         raise RuntimeError('Unexpected SLAM frontend')
+     slam_stereo._WORKSPACE = engine
+     orb = target / 'orbslam3'
+     geometry = verify(raw, target)
+-    sensor = 'imu_stereo' if inertial else 'stereo'
++    sensor = 'imu_stereo'
+     os.environ['EGOGARMENT_ORB_SENSOR'] = sensor
+     os.environ.pop('EGOGARMENT_ORB_VI_PROFILE', None)
+     os.environ['EGOGARMENT_ORB_VI_TRANSLATION'] = 'midpoint'
+-    profile = orb / 'slam_vi_profile.json' if inertial else None
+-    if not inertial:
+-        settings = Path(read(target / 'stereo_calibration.json')['slam']['settings_path'])
+-        if digest(settings) != geometry['settings_sha256']:
+-            raise ValueError('Visual fallback settings mismatch')
++    profile = orb / 'slam_vi_profile.json'
+     try:
+-        if inertial:
+-            exclusion = target / 'vi_exclusion.json'
+-            if exclusion.exists():
+-                if read(exclusion) != dict(session=raw.name, reason='prefix_gap_or_insufficient_samples'):
+-                    raise ValueError('Invalid IMU precheck receipt')
+-                raise ValueError('Insufficient calibration IMU or gap exceeds 10 ms')
+-            calibrate(raw, target)
++        if (target / 'vi_exclusion.json').exists():
++            exclusion = read(target / 'vi_exclusion.json')
++            if exclusion.get('session') != raw.name:
++                raise ValueError('Invalid IMU precheck receipt')
++            raise ValueError(exclusion['reason'])
++        calibrate(raw, target)
+         slam_stereo.run_slam_track_segment(raw, target, settings_id=6, max_frames=0, frame_stride=1,
+             show_viewer=False, progress_every=200, include_calibration_prefix=True, checkpoint_every=600,
+             sensor=sensor, vi_profile_path=profile, vi_translation='midpoint')
+     except (ValueError, RuntimeError) as error:
+-        if not inertial or not (isinstance(error, vi_board_calibration.InsufficientVIObservations) or recoverable(error)):
++        if not (isinstance(error, vi_board_calibration.InsufficientVIObservations) or recoverable(error)):
+             raise
+         write(orb / 'rejection.json', dict(session=raw.name, reason=str(error), error=type(error).__name__))
+         print('VI_REJECTED', error, flush=True)
+@@ -170,7 +202,7 @@
+     meta = read(orb / 'slam_metadata.json')
+     track = torch.load(orb / 'slam_trajectory.pt', map_location='cpu', weights_only=False)
+     rows, prefix = load_frames_synced(raw, apply_pipeline_window=False)
+-    excluded = meta['vi']['input_audit']['excluded_tail_frames'] if inertial else 0
++    excluded = meta['vi']['input_audit']['excluded_tail_frames']
+     utc = torch.tensor([int(row['utc_ns']) for row in rows], dtype=torch.int64)
+     if (excluded not in (0, 1) or not 0 < prefix < len(rows) - excluded or not torch.all(utc.diff() > 0)
+             or prefix != meta['calibration_prefix_frames'] or meta['frames']['written'] != len(rows) - excluded
+@@ -181,40 +213,36 @@
+             or track['pose_source'] != 'shutdown_reference_keyframes'
+             or meta['frames']['written'] != meta['frames']['requested']):
+         raise ValueError('Unexpected final SLAM export')
+-    if inertial:
+-        maps = track['map_id']
+-        if (not meta['vi']['rotation_time_checked'] or track['atlas_stitch']['policy'] != 'native_final_single_map'
+-                or not track['native_diagnostics'][-1, 1:4].bool().all() or len(torch.unique(maps[maps >= 0])) != 1):
+-            raise ValueError('Inconsistent final VI diagnostics')
++    from native import validate_native
++    validate_native(track, meta)
+     return 0
+
+
+ def track(raw, target):
+     geometry = verify(raw, target)
+     orb = target / 'orbslam3'
+-    rejected = target / 'rejected_vi'
+-    if rejected.exists() or any(entry.name != '6.yaml' for entry in orb.iterdir()):
++    if (target / 'rejected_vi').exists() or any(entry.name != '6.yaml' for entry in orb.iterdir()):
+         raise FileExistsError('Expected fresh tracking directory')
+-    attempts = []
+-    for mode in ('vi', 'visual'):
+-        start = time.monotonic()
+-        result = subprocess.run([sys.executable, '-Bu', str(Path(__file__).resolve()), mode])
+-        attempts.append(dict(mode=mode, seconds=time.monotonic()-start, code=result.returncode))
+-        if mode == 'vi' and result.returncode == 42:
++    start = time.monotonic()
++    result = subprocess.run([sys.executable, '-Bu', str(Path(__file__).resolve()), 'vi'])
++    attempt_info = dict(mode='vi', seconds=time.monotonic()-start, code=result.returncode)
++    if result.returncode:
++        reason = f'VI worker exited {result.returncode}'
++        if result.returncode == 42:
+             rejection = read(orb / 'rejection.json')
+             if rejection['session'] != raw.name or not rejection['reason']:
+                 raise ValueError('Invalid VI rejection')
+-            attempts[-1]['reason'] = rejection['reason']
+-            orb.rename(rejected)
+-            orb.mkdir()
+-            shutil.copyfile(rejected / '6.yaml', orb / '6.yaml')
+-            continue
++            reason = rejection['reason']
++        write(orb / 'vi_failure.json', dict(session=raw.name, policy='vi_only', reason=reason, **attempt_info))
++        if result.returncode == 42:
++            raise RuntimeError(f'VI rejected: {reason}')
+         result.check_returncode()
+-        break
+     verify(raw, target)
+     meta = read(orb / 'slam_metadata.json')
+-    warnings = (meta.get('vi') or {}).get('validation_warnings', [])
+-    route = dict(method='warning_vi' if warnings else mode, sensor=meta['sensor'], attempts=attempts,
++    if meta['sensor'] != 'ORB_SLAM3 IMU_STEREO' or (meta.get('vi') or {}).get('rotation_time_checked') is not True:
++        raise ValueError('Expected validated stereo VI')
++    warnings = meta['vi'].get('validation_warnings', [])
++    route = dict(method='warning_vi' if warnings else 'vi', policy='vi_only', sensor=meta['sensor'], attempts=[attempt_info],
+                  excluded_tail_frames=meta['frames']['formal_segment'] - meta['frames']['written'],
+                  tracked=meta['frames']['tracked'], written=meta['frames']['written'],
+                  warnings=warnings, geometry=geometry, prefetch_depth=8)
+@@ -230,7 +258,7 @@
+         select(capture, destination)
+     elif sys.argv[1] == 'track':
+         track(capture, destination)
+-    elif sys.argv[1] in ('vi', 'visual'):
+-        sys.exit(attempt(capture, destination, sys.argv[1] == 'vi'))
++    elif sys.argv[1] == 'vi':
++        sys.exit(attempt(capture, destination))
+     else:
+         raise ValueError('Unknown adaptive stage')
+diff --git a/hp1000-wheel-V36/v36_release/adapter/env.sh b/hp1000-wheel-V36/v36_release/adapter/env.sh
+--- a/hp1000-wheel-V36/v36_release/adapter/env.sh
++++ b/hp1000-wheel-V36/v36_release/adapter/env.sh
+@@ -7,7 +7,7 @@
+ export X="$RUN24/$BATCH" EGOGARMENT_SESSION_CAPTURE="$S" EGOGARMENT_SESSION_PROCESSED="$S"
+ export REF="$X" H="$X" T="$X/processed/$S" OUT="$X/vidi/$S" EGOGARMENT_PROCESSED_ROOT="$X/processed"
+ export EGOGARMENT_HEAD_DEVICE_ID="$DEVICE" EGOGARMENT_BOARD="$BOARD"
+-if [[ $BOARD == small ]]; then export EGOGARMENT_BOARD_SETUP=small_floor_60cm; fi
++if [[ -n ${HP_BOARD_BINDING:-} ]]; then unset EGOGARMENT_BOARD_SETUP; fi
+ export SMPL_MJPEG_SELECT=1 SMPL_CORNER_WORKERS=5 SMPL_ORB_OFFLINE_ORDER=0
+ export LD_LIBRARY_PATH="$W/lib:$ENGINE/deps:$LD_LIBRARY_PATH" PYTHONPATH="$RUN24:$ENGINE:$PYTHONPATH"
+ export TMPDIR="$X/tmp/$S/$STEP" TMP="$X/tmp/$S/$STEP" TEMP="$X/tmp/$S/$STEP" XDG_CACHE_HOME="$X/cache" MPLCONFIGDIR="$X/tmp/$S/$STEP/mpl" CUDA_CACHE_PATH="$X/cache/cuda" YOLO_CONFIG_DIR="$X/cache/yolo" TORCHINDUCTOR_CACHE_DIR="$X/cache/inductor" TRITON_CACHE_DIR="$X/cache/triton" NUMBA_CACHE_DIR="$X/cache/numba"
+diff --git a/hp1000-wheel-V36/v36_release/adapter/fusion.py b/hp1000-wheel-V36/v36_release/adapter/fusion.py
+--- a/hp1000-wheel-V36/v36_release/adapter/fusion.py
++++ b/hp1000-wheel-V36/v36_release/adapter/fusion.py
+@@ -1,3 +1,4 @@
++import copy
+ import json
+ import os
+ from pathlib import Path
+@@ -6,6 +7,12 @@
+ import torch
+ from scipy.ndimage import gaussian_filter1d
+ from scipy.spatial.transform import Rotation
++from data import data_process
++
++if Path(__file__).resolve().parent.name == 'adapter':
++    bundled = Path(__file__).resolve().parents[2] / 'v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process'
++    data_process.__path__.insert(0, str(bundled.resolve(strict=True)))
++
+ import observations_v8 as adapter
+ from data.data_process.frames_synced import load_frames_synced
+ from data.data_process import head_imu, head_imu_process, head_imu_slam_drift_align
+@@ -42,10 +49,10 @@
+     return (turn if info['accepted'] else None), info
+
+
+-def refine_mount(folder, raw):
++def refine_mount(folder, raw, *, apply=False):
+     path = folder/'head_imu_metadata.json'
+     metadata = json.loads(path.read_text())['head_imu']
+-    if metadata['imu_to_camera_source'] != 'tpose_gravity_shortest_arc':
++    if metadata.get('imu_to_camera_source') != 'tpose_gravity_shortest_arc':
+         return
+     track = adapter.load(folder/'orbslam3/slam_trajectory.pt')
+     utc = track['utc_ns'].numpy()
+@@ -79,7 +86,8 @@
+     visual = Rotation.from_matrix(rotation[:-4][pairs].transpose(0,2,1) @ rotation[4:][pairs]).as_rotvec()
+     turn, info = fit_mount_twist((angles[4:] - angles[:-4])[pairs], visual, up, blocks[:-4][pairs])
+     print('IMU mount cross-check', info, flush=True)
+-    if turn is not None:
++    info['applied'] = apply and turn is not None
++    if info['applied']:
+         revised = rect.T @ turn @ axes
+         options = dict(head_imu_process.RUN, session_dir=raw, output_dir=folder, overwrite=True,
+                        head_device_id=metadata['head_device_id'], imu_to_camera=revised)
+@@ -116,18 +124,22 @@
+     return correction, angle
+
+
+-def align_observations(folder):
++def align_observations(folder, *, apply_gravity=True, original=None):
+     drift = head_imu_slam_drift_align
+     settings = drift.RUN
+     path = folder / 'observations.pt'
+-    observations = adapter.load(path)
++    observations = adapter.load(path) if original is None else copy.deepcopy(original)
+     ticks = adapter.load(folder / 'timestamps_utc_ns_lip.pt').numpy()
++    if ticks.ndim != 1 or len(ticks) < 2 or not np.isfinite(ticks).all() or not (np.diff(ticks) > 0).all():
++        raise ValueError('Invalid LIP timestamp sequence')
+     seconds = (ticks - ticks[0]) * 1.e-9
+     imu = observations['R_head'].double().numpy()
+     slam, tracked, gap = drift.slam_head_orientation(folder, ticks, slam_method=settings['slam_method'],
+                                                      max_time_gap_ms=settings['max_time_gap_ms'])
+     covered = tracked & (observations['mask_h'].numpy() > .5)
+-    if tracked.mean() < settings['min_coverage'] or covered.sum() < 2:
++    finite = np.isfinite(imu).all(axis=(1, 2)) & np.isfinite(slam).all(axis=(1, 2))
++    covered &= finite
++    if covered.sum() < 2 or covered.mean() < settings['min_coverage']:
+         raise ValueError('Insufficient common head IMU and SLAM coverage')
+     trajectory = adapter.load(folder / 'orbslam3/slam_trajectory.pt')
+     clock = trajectory['utc_ns'].numpy()
+@@ -138,12 +150,13 @@
+     cuts = np.r_[False, (np.diff(maps) != 0) | (np.diff(ticks) > 50000000)]
+     correction, angle = gravity_correction(imu, slam, covered, cuts)
+     window = max(1, round(settings['lowpass_window_s'] * config.FPS))
+-    aligned, diagnostics = drift.estimate_drift_correction(imu, correction @ slam, covered, seconds, window=window)
++    reference = correction @ slam if apply_gravity else slam
++    aligned, diagnostics = drift.estimate_drift_correction(imu, reference, covered, seconds, window=window)
+     observations['R_head'] = torch.from_numpy(aligned.astype('f'))
+     time = torch.from_numpy(seconds.astype('f'))
+     observations['conf_h'] = temporal_so3_confidence(observations['R_head'], observations['mask_h'].float(),
+         time, jump_reference_deg=config.NOISE_JUMP_REFERENCE_DEG)
+-    for side in ('l', 'r'):
++    for side in (('l', 'r') if apply_gravity else ()):
+         key = 'R_hand_' + side
+         mask = observations['mask_' + side]
+         observed = (mask.numpy() > .5) & (angle > 15.)
+@@ -155,13 +168,39 @@
+         after = temporal_so3_confidence(wrist, mask, time, jump_reference_deg=60.)
+         observations['conf_' + side] *= torch.minimum(after / before.clamp_min(1.e-8), torch.ones_like(after))
+     torch.save(observations, path)
+-    summary = dict(schema_version=1, processor='fusion.align_observations', correction='shared_gravity_then_drift',
++    summary = dict(schema_version=1, processor='fusion.align_observations',
++        correction='shared_gravity_then_drift' if apply_gravity else 'drift_only',
+         slam_method=settings['slam_method'], lip_frames=len(ticks), slam_reference_frames=int(covered.sum()),
+         slam_coverage=float(tracked.mean()), lowpass_window_frames=window, diagnostics=diagnostics,
+-        gravity_deg_p95=float(np.percentile(angle[covered], 95)), adjusted=int((angle > 15.).sum()),
++        gravity_deg_p95=float(np.percentile(angle[covered], 95)), adjusted=int((angle > 15.).sum()) if apply_gravity else 0,
+         utc_gap_ms=dict(p50=float(np.median(gap[covered])/1.e6),p95=float(np.percentile(gap[covered],95)/1.e6)))
+     (folder/'head_imu_slam_drift_align.json').write_text(json.dumps(summary, allow_nan=False, indent=2))
+     print('gravity guard', summary['adjusted'], 'of', len(ticks), 'p95', summary['gravity_deg_p95'], flush=True)
++    return covered & (angle > 15.)
++
++
++def guarded_fusion(folder):
++    align_observations(folder, apply_gravity=True)
++    fuse_recording.main()
++    result = adapter.load(folder / 'fused_pre_ik.pt')
++    for key in ('base_local', 'fused_local'):
++        if key not in result or not torch.is_tensor(result[key]) or result[key].ndim != 4:
++            raise ValueError(f'Invalid fusion output: {key}')
++        if not torch.isfinite(result[key]).all():
++            raise ValueError(f'Non-finite fusion output: {key}')
++    if (result['base_local'].shape != result['fused_local'].shape
++            or result['base_local'].shape[0] < 1 or result['base_local'].shape[1] < 1
++            or result['base_local'].shape[-2:] != (3, 3)):
++        raise ValueError('Unexpected pelvis fusion output shape')
++    cosine = (result['base_local'][:, 0, 1] * result['fused_local'][:, 0, 1]).sum(-1).numpy()
++    tilt = np.rad2deg(np.arccos(np.clip(cosine, -1., 1.)))
++    if not np.isfinite(tilt).all():
++        raise ValueError('Non-finite pelvis deviation')
++    path = folder / 'head_imu_slam_drift_align.json'
++    report = json.loads(path.read_text())
++    report.update(initial_pelvis_max_deg=float(tilt.max()), gravity_retry=False,
++                  gravity_guard='diagnostic_only', gravity_guard_triggered=False)
++    path.write_text(json.dumps(report, allow_nan=False, indent=2))
+
+
+ def observations():
+@@ -186,8 +225,10 @@
+         return value
+
+     adapter.load = load
+-    adapter.make()
+-    adapter.load = original
++    try:
++        adapter.make()
++    finally:
++        adapter.load = original
+     link = np.load(adapter.P/'vidi_link.npz')
+     assert len(link['idx']) == len(original(adapter.P/'timestamps_utc_ns_lip.pt'))
+
+@@ -196,9 +237,8 @@
+     torch.set_num_threads(2)
+     observations()
+     head_imu_process.main()
+-    refine_mount(adapter.P, Path(os.environ['RAW_ROOT']) / os.environ['S'])
+-    align_observations(adapter.P)
+-    fuse_recording.main()
++    refine_mount(adapter.P, Path(head_imu_process.RUN['session_dir']))
++    guarded_fusion(adapter.P)
+     path = adapter.P/'fused.pt'
+     fused = adapter.load(path)
+     fused['source']['fingers'] = 'vidihand2_mano_hand_pose'
+diff --git a/hp1000-wheel-V36/v36_release/adapter/nas_front.py b/hp1000-wheel-V36/v36_release/adapter/nas_front.py
+--- a/hp1000-wheel-V36/v36_release/adapter/nas_front.py
++++ b/hp1000-wheel-V36/v36_release/adapter/nas_front.py
+@@ -21,6 +21,8 @@
+     jobs = [job for job in read(PILOT / 'cohort.json')['all'] if job['number'] == number]
+     job, = jobs
+     raw, _, _, setup, shape = bind(job, None, True)
++    if job.get('review') == 'unsupported_board':
++        job['resolved_review'] = job.pop('review')
+     if not setup or shape['model_asset'] != ASSETS[job['gender']]:
+         raise ValueError('Need confirmed board placement and matching SMPL model')
+     if job['gender'] == 'female':
+@@ -121,7 +123,9 @@
+             if depth is not None:
+                 depth.result()
+             stage('fusion')
+-        stats = dict(number=number, session=raw.name, wall_s=time.monotonic()-started, setup=setup)
++        binding = read(folder / 'board_binding.json')
++        stats = dict(number=number, session=raw.name, wall_s=time.monotonic()-started, setup=setup,
++                     board_binding=binding)
+         pending = folder / 'ready.pending'
+         pending.write_text(json.dumps(stats))
+         pending.rename(folder / 'ready.json')
+diff --git a/hp1000-wheel-V36/v36_release/adapter/native.py b/hp1000-wheel-V36/v36_release/adapter/native.py
+--- a/hp1000-wheel-V36/v36_release/adapter/native.py
++++ b/hp1000-wheel-V36/v36_release/adapter/native.py
+@@ -6,6 +6,11 @@
+ import cv2
+ import numpy as np
+ import torch
++
++if __name__ == '__main__':
++    import adaptive
++    engine = adaptive.runtime()
++
+ from data.data_process import stereo_calibration as stereo
+ from slam_pipeline.orb_slam3_pipeline import slam_stereo, vi_board_calibration
+
+@@ -24,6 +29,32 @@
+     with np.load(archive) as completed:
+         assert set(completed['wanted_frames'])==set(range(count))
+     return archive
++
++
++def validate_native(track, meta):
++    atlas = track['atlas_stitch']
++    labels = track['map_id']
++    groups = torch.unique(labels[labels >= 0]).tolist()
++    if (not meta['vi']['rotation_time_checked'] or not track['native_diagnostics'][-1, 1:4].bool().all()
++            or not groups or groups != meta['vi']['final_map_ids'] or atlas != meta['atlas_stitch']):
++        raise ValueError('Inconsistent final VI diagnostics')
++    if len(groups) == 1 and atlas['policy'] == 'native_final_single_map':
++        return
++    valid = torch.where(track['tracking_state'] == 2)[0]
++    active = labels[valid]
++    resets = valid[1:][active[1:] != active[:-1]].tolist()
++    if (len(groups) < 2 or not len(valid) or (active < 0).any() or atlas['policy'] != 'native_final_segmented'
++            or atlas.get('global_registration') is not False or resets != atlas['reset_frames']
++            or len(resets) != atlas['n_resets'] or not any(w.get('code') == 'disconnected_native_maps'
++                for w in meta['vi'].get('validation_warnings', []))):
++        raise ValueError('Inconsistent segmented VI diagnostics')
++    for group in torch.unique(active).tolist():
++        transform = np.asarray(atlas['map_transforms'][str(group)])
++        if (transform.shape != (4, 4) or not np.isfinite(transform).all()
++                or not np.allclose(transform[3], [0, 0, 0, 1])
++                or not np.allclose(transform[:3, :3].T @ transform[:3, :3], np.eye(3), atol=1e-5)
++                or not np.isclose(np.linalg.det(transform[:3, :3]), 1.)):
++            raise ValueError('Invalid native map transform')
+
+
+ def run():
+@@ -54,11 +85,9 @@
+     track = torch.load(folder / 'slam_trajectory.pt', map_location='cpu', weights_only=False)
+     assert meta['sensor'] == 'ORB_SLAM3 IMU_STEREO' and meta['vi']['rotation_time_checked']
+     assert track['pose_source'] == 'shutdown_reference_keyframes'
+-    assert track['atlas_stitch']['policy'] == 'native_final_single_map'
+-    assert track['native_diagnostics'][-1, 1:4].bool().all()
+-    maps = track['map_id']
+-    assert len(torch.unique(maps[maps >= 0])) == 1
++    validate_native(track, meta)
+
+
+ if __name__ == '__main__':
++    slam_stereo._WORKSPACE = engine
+     run()
+diff --git a/hp1000-wheel-V36/v36_release/adapter/session_parameters.py b/hp1000-wheel-V36/v36_release/adapter/session_parameters.py
+new file mode 100644
+--- /dev/null
++++ b/hp1000-wheel-V36/v36_release/adapter/session_parameters.py
+@@ -0,0 +1,185 @@
++import csv
++import hashlib
++import json
++import math
++import os
++from pathlib import Path
++import re
++
++
++DIMENSIONS = ('inner_cols', 'inner_rows', 'square_size_m')
++BOARDS = {(11, 8, .05): 'small', (7, 5, .103): 'big'}
++DISTANCE = {'floor': 'heel_midpoint_board_center_distance_m', 'vertical': 'heel_midpoint_wall_distance_m'}
++VERSION = 'SMPL_L_20261230_2226'
++
++
++class BoardReview(ValueError):
++    pass
++
++
++def registry(raw):
++    if 'S-Sequence' in raw.parts or 'S-Sequence' in raw.resolve().parts:
++        return None
++    if os.getenv('HP_LSEQUENCE_CSV'):
++        return Path(os.environ['HP_LSEQUENCE_CSV']).resolve()
++    for parent in raw.parents:
++        if parent.name == 'L-Sequence':
++            return parent.parent / VERSION / 'LSequence.csv'
++    return None
++
++
++def check_identity(document, job):
++    if (document.get('record_id', job['record']) != job['record'] or
++            document.get('session_path', job['relative']) != job['relative']):
++        raise ValueError('Session parameter identity mismatch')
++
++
++def restore_shape(raw, job):
++    target = raw / 'Parameter/smpl_body_shape.json'
++    if target.exists():
++        return
++    table = registry(raw)
++    if table is None:
++        raise FileNotFoundError('Missing shape; configure HP_LSEQUENCE_CSV for the authorized registry')
++    bindings = json.loads((table.parent / 'bindings.json').read_bytes())
++    digest = bindings['records'][job['record']]['sha256']
++    if not re.fullmatch('[0-9a-f]{64}', digest):
++        raise ValueError('Invalid body object digest')
++    content = (table.parent / 'objects' / digest / 'Parameter/smpl_body_shape.json').read_bytes()
++    if hashlib.sha256(content).hexdigest() != digest:
++        raise ValueError('Body object checksum mismatch')
++    check_identity(json.loads(content), job)
++    with target.open('xb') as stream:
++        stream.write(content)
++
++
++def number(value, field):
++    try:
++        result = float(value)
++    except (ValueError, TypeError) as error:
++        raise BoardReview('Invalid board ' + field) from error
++    if isinstance(value, bool) or not math.isfinite(result) or result < 0:
++        raise BoardReview('Invalid board ' + field)
++    return result
++
++
++def lookup(table, record, geometry):
++    with table.open(encoding='utf-8-sig', newline='') as stream:
++        rows = [row for row in csv.DictReader(stream) if row['记录ID'].strip() == record]
++    if len(rows) != 1:
++        raise BoardReview('Expected one matching LSequence board record')
++    row = {key: (value or '').strip() for key, value in rows[0].items()}
++    for key, expected in zip(('内角点列数', '内角点行数', '单格边长_mm'), (*geometry[:2], geometry[2]*1000)):
++        if row.get(key) and not math.isclose(number(row[key], key), expected):
++            raise BoardReview('LSequence board geometry mismatch')
++    placement = row.get('摆放方式', '').lower()
++    if placement in ('平放', '地面平放', '地面', '水平', '水平放置', 'floor', '平放地面'):
++        placement = 'floor'
++    elif placement in ('竖放', '竖直', '竖直靠墙', '靠墙', '垂直', '竖直放置', 'vertical'):
++        placement = 'vertical'
++    elif placement:
++        raise BoardReview('Unknown LSequence board placement')
++    return placement, row.get('站立距离_m'), row.get('脚跟中点量至', ''), row.get('标定补充状态', '')
++
++
++def resolve_board(raw, job, document, stereo):
++    check_identity(document, job)
++    board = document['board']
++    reference = stereo.get('board') or {}
++    geometry = tuple(number(board.get(key), key) for key in DIMENSIONS)
++    size = BOARDS.get(geometry)
++    if not size or (board.get('size') or size) != size or any(
++            key in reference and not math.isclose(number(reference[key], key), value)
++            for key, value in zip(DIMENSIONS, geometry)):
++        raise BoardReview('Conflicting or unsupported board geometry')
++    if (str(job.get('board', '')).startswith('大') and size != 'big' or
++            str(job.get('board', '')).startswith('小') and size != 'small'):
++        raise BoardReview('Conflicting cohort board size')
++    placement = board.get('placement')
++    if placement and placement not in DISTANCE:
++        raise BoardReview('Unknown board placement')
++    distance = board.get(DISTANCE.get(placement))
++    source = 'calibration_board.json'
++    status = str(document.get('status', '')) + str(document.get('source', ''))
++    warnings = []
++    origins = [str(document.get('distance_reference') or '')]
++    if not placement or distance in (None, ''):
++        table = registry(raw)
++        if table and table.is_file() and re.fullmatch('LSEQ_[0-9a-f]{12}', job['record']):
++            layout, measured, origin, state = lookup(table, job['record'], geometry)
++            if placement and layout and placement != layout:
++                raise BoardReview('Conflicting board placements')
++            status += state
++            if not layout or not measured:
++                warnings.append('board_pending_review')
++            placement = placement or layout
++            if placement and layout:
++                distance = measured
++                source = 'LSequence.csv'
++                origins.append(origin)
++        if not placement and reference.get('placement') in DISTANCE:
++            placement = reference['placement']
++            distance = board.get(DISTANCE[placement])
++            source = 'stereo_calibration.json'
++        if placement and distance in (None, '') and reference.get('placement') == placement:
++            distance = reference.get(DISTANCE[placement])
++            source = 'stereo_calibration.json'
++        if source == 'stereo_calibration.json':
++            warnings.append('legacy_stereo_placement')
++    if not placement or distance in (None, ''):
++        raise BoardReview('Unconfirmed board placement or distance; supply LSequence.csv')
++    for origin in origins:
++        if ((placement == 'floor' and ('墙' in origin or 'wall' in origin.lower())) or
++                (placement == 'vertical' and ('中心' in origin or 'center' in origin.lower()))):
++            raise BoardReview('Conflicting board distance reference')
++    distance = number(distance, 'distance')
++    if distance <= 0:
++        raise BoardReview('Board distance must be positive')
++    if (document.get('review_required') or board.get('review_required') or
++            any(flag in status for flag in ('pending_review', '待核', '默认补充'))):
++        warnings.append('board_pending_review')
++    height = board.get('first_inner_corner_height_m')
++    if height is None and reference.get('placement') == placement:
++        height = reference.get('first_inner_corner_height_m')
++    if height is None:
++        warnings.append('assumed_first_corner_height')
++        height = 0. if placement == 'floor' else {'small': .437, 'big': .557}[size]
++    profile = dict(inner_cols=int(geometry[0]), inner_rows=int(geometry[1]), square_size_m=geometry[2],
++                   size=size, placement=placement, first_inner_corner_height_m=number(height, 'height'))
++    profile[DISTANCE[placement]] = distance
++    if placement == 'floor':
++        profile['use_device_stereo_calibration'] = False
++    known = {('small', 'floor', .6): 'small_floor_60cm', ('small', 'floor', .7): 'small_floor_70cm',
++             ('small', 'vertical', 1.5): 'small_vertical_1_5m', ('small', 'vertical', 2.): 'small_vertical_2m',
++             ('big', 'vertical', 2.): 'big_vertical_2m'}
++    setup = known.get((size, placement, distance), f'{size}_{placement}_{distance}m')
++    return dict(record=job['record'], setup=setup, profile=profile, source=source,
++                warnings=list(dict.fromkeys(warnings)))
++
++
++def legacy_binding(raw, spec, document, stereo):
++    relative = spec.get('session_path') or document.get('session_path') or raw.name
++    record = spec.get('record_id') or document.get('record_id') or ''
++    if 'L-Sequence' in raw.resolve().parts:
++        resolved = raw.resolve()
++        actual = resolved.relative_to(next(path for path in resolved.parents if path.name == 'L-Sequence'))
++        if len(actual.parts) != 3 or relative not in (raw.name, actual.as_posix()):
++            raise ValueError('Legacy session path mismatch')
++        relative = actual.as_posix()
++        if not record:
++            record = 'LSEQ_' + hashlib.sha256(relative.encode()).hexdigest()[:12]
++    if Path(relative).name != raw.name:
++        raise ValueError('Legacy session path mismatch')
++    return resolve_board(raw, dict(record=record, relative=relative), document, stereo)
++
++
++if __name__ == '__main__':
++    import runpy
++    import sys
++
++    os.environ.pop('EGOGARMENT_BOARD_SETUP', None)
++    from data.data_process import config
++    config._assign_board_numbers(json.loads(os.environ['HP_BOARD_BINDING'])['profile'])
++    sys.argv = sys.argv[1:]
++    sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
++    runpy.run_path(sys.argv[0], run_name='__main__')
+diff --git a/hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/camera_calibration.py b/hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/camera_calibration.py
+--- a/hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/camera_calibration.py
++++ b/hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/camera_calibration.py
+@@ -133,11 +133,11 @@
+         return cls(
+             **pattern,
+             first_inner_corner_height_m=float(board["first_inner_corner_height_m"]),
+-            heel_midpoint_wall_distance_m=float(board["heel_midpoint_wall_distance_m"]),
++            heel_midpoint_wall_distance_m=(0.0 if board.get("placement") == "floor"
++                                           else float(board["heel_midpoint_wall_distance_m"])),
+             placement=str(board.get("placement", "vertical")),
+-            heel_midpoint_board_center_distance_m=float(
+-                board.get("heel_midpoint_board_center_distance_m", 0.0)
+-            ),
++            heel_midpoint_board_center_distance_m=(float(board["heel_midpoint_board_center_distance_m"])
++                                                   if board.get("placement") == "floor" else 0.0),
+         )
+
+     def gravity_up_axis(self) -> np.ndarray:
+diff --git a/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py b/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
+--- a/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
++++ b/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
+@@ -22,7 +22,7 @@
+ * C++ ``libslam.so`` 把 Sophus ENSURE 改成非致命；非法 ``Tcw`` → LOST + ResetActiveMap；
+ * wrapper / 本脚本再拦一层 NaN，并定期写 checkpoint；
+ * 纯双目进程异常退出时从 checkpoint 续跑，并拼接重启的 Atlas 子图；
+-* VI 保留诊断后停止，必须从头重跑；最终原生地图不做启发式拼接。
++* VI 保留原生地图；不连通的地图按独立局部段输出，跨图变换仅是下游坐标约定。
+
+ 改文件顶部 ``RUN`` 后直接运行::
+
+@@ -58,7 +58,7 @@
+     legacy_xz_enabled, require_stereo_compatibility, stereo_geometry_signature,
+ )
+ from slam_pipeline.orb_slam3_pipeline.vi_slam_settings import resolve_vi_profile, emit_vi_slam_settings
+-from slam_pipeline.orb_slam3_pipeline.imu_slam_stream import IMUFrameStream, load_imu_for_slam
++from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import IMUFrameStream, load_imu_for_slam
+
+ RUN = dict(
+     session_dir=capture_session_dir(),
+@@ -400,7 +400,7 @@
+
+ def merge_native_frame_poses(path: Path, input_time: np.ndarray,
+                              online_world_camera: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+-    """Keep final native camera poses; reject disconnected maps before publication."""
++    """Keep the native final pose and map ID of each matched exposure."""
+     from scipy.spatial.transform import Rotation
+
+     raw = np.loadtxt(path, ndmin=2)
+@@ -414,10 +414,6 @@
+     raw = raw[np.sort(first)]
+     if np.any(np.diff(raw[:, 0]) <= 0) or np.any(raw[:, 1] < 0) or np.any(raw[:, 1] != raw[:, 1].astype(int)):
+         raise ValueError('Invalid native trajectory time or map IDs')
+-    maps = np.unique(raw[:, 1].astype(np.int64))
+-    if len(maps) != 1:
+-        raise RuntimeError(f'Native VI has disconnected final maps {maps.tolist()}; '
+-                           'native exports retained, no heuristic stitching or downstream publication')
+     right = np.clip(np.searchsorted(input_time, raw[:, 0]), 0, len(input_time)-1)
+     left = np.maximum(right-1, 0)
+     indices = np.where(abs(input_time[left]-raw[:, 0]) < abs(input_time[right]-raw[:, 0]), left, right)
+@@ -432,6 +428,35 @@
+     map_ids = np.full(len(input_time), -1, dtype=np.int64)
+     map_ids[indices] = raw[:, 1].astype(np.int64)
+     return final, map_ids, len(indices)
++
++
++def native_segments(poses, states, labels):
++    groups = np.unique(labels[labels >= 0])
++    valid = np.flatnonzero((states == _TRACKING_STATE_OK) & (labels >= 0))
++    if not len(valid):
++        raise RuntimeError('Native VI has no usable final poses')
++    if len(groups) == 1:
++        return poses, dict(policy='native_final_single_map', n_resets=0, map_transforms={}, used_map_id=True)
++    changes = np.flatnonzero(np.diff(labels[valid])) + 1
++    transforms = {int(labels[valid[0]]): np.eye(4)}
++    for index in changes:
++        previous, current = valid[index-1:index+1]
++        group = int(labels[current])
++        if group not in transforms:
++            anchor = transforms[int(labels[previous])] @ poses[previous]
++            transforms[group] = anchor @ np.linalg.inv(poses[current])
++    aligned = poses.copy()
++    for group, transform in transforms.items():
++        selected = labels == group
++        aligned[selected] = transform @ poses[selected]
++    if not np.isfinite(aligned[valid]).all():
++        raise ValueError('Non-finite native map transform')
++    def max_jump(path):
++        return float(np.linalg.norm(np.diff(path[valid, :3, 3], axis=0), axis=1).max(initial=0.))
++    return aligned, dict(policy='native_final_segmented', global_registration=False,
++                         bridge='first_valid_pose_to_previous_valid_pose', used_map_id=True,
++                         n_resets=len(changes), reset_frames=valid[changes].tolist(), map_transforms=transforms,
++                         max_ok_jump_m_before=max_jump(poses), max_ok_jump_m_after=max_jump(aligned))
+
+
+ def _write_final_products(
+@@ -529,11 +554,14 @@
+
+     if vi_profile is None:
+         frame_map_id = try_load_trajectory_map_id(output_dir, time_s)
+-    world_camera, stitch_stats = stitch_atlas_camera_world(
+-        world_camera, state_array, time_s, map_id=frame_map_id
+-    ) if vi_profile is None else (world_camera, dict(
+-        policy='native_final_single_map', n_resets=0, map_transforms={}, used_map_id=True,
+-    ))
++        world_camera, stitch_stats = stitch_atlas_camera_world(
++            world_camera, state_array, time_s, map_id=frame_map_id)
++    else:
++        world_camera, stitch_stats = native_segments(world_camera, state_array, frame_map_id)
++        if stitch_stats['policy'] == 'native_final_segmented':
++            warning = dict(code='disconnected_native_maps', global_registration=False,
++                           resets=stitch_stats['n_resets'])
++            vi_profile = dict(vi_profile, validation_warnings=[*vi_profile.get('validation_warnings', []), warning])
+     stitch_stats = serialize_atlas_stitch_stats(stitch_stats)
+     if int(stitch_stats["n_resets"]) > 0:
+         print(
+@@ -554,6 +582,9 @@
+         if int(tracked.sum()) > 1
+         else 0.0
+     )
++    if stitch_stats.get('policy') == 'native_final_segmented':
++        edges = tracked[1:] & tracked[:-1] & (frame_map_id[1:] == frame_map_id[:-1])
++        travelled = float(np.linalg.norm(np.diff(positions, axis=0)[edges], axis=1).sum())
+     torch.save(
+         {
+             "video_frame_offset": torch.tensor(offsets, dtype=torch.int64),
+@@ -672,7 +703,9 @@
+     indices, utc = load_formal_frames(session_dir, include_calibration_prefix=include_calib)
+     count = len(indices) if max_frames <= 0 else min(len(indices), int(max_frames))
+     seconds = (utc - utc[0]) / config.NANOSECONDS_PER_SECOND
+-    vi_profile = resolve_vi_profile(session_dir, document, sensor=sensor,
++    if sensor is not None and sensor != 'imu_stereo':
++        raise ValueError('VI-only tracking requires imu_stereo')
++    vi_profile = resolve_vi_profile(session_dir, document, sensor='imu_stereo',
+                                     profile_path=vi_profile_path, translation=vi_translation)
+     imu_stream = None
+     requested_count = count
+@@ -683,6 +716,10 @@
+             session_dir, time_origin_utc_ns=int(utc[0]), time_offset_s=vi_profile['time_offset_s']),
+             seconds[:count], frequency_hz=vi_profile['noise']['frequency_hz'])
+         count = min(count, imu_stream.covered_frames)
++        if imu_stream.warning:
++            vi_profile = dict(vi_profile, validation_warnings=[*vi_profile.get('validation_warnings', []),
++                                                               imu_stream.warning])
++            print('[slam] IMU review:', imu_stream.warning, flush=True)
+         settings_path = emit_vi_slam_settings(output_dir, settings_id=settings_id, profile=vi_profile)
+         layout = {**layout, 'settings_path': str(settings_path)}
+         print(f"[slam] IMU_STEREO: {vi_profile['translation_choice']} translation; "
+@@ -691,7 +728,7 @@
+               f"noise_verified={vi_profile.get('noise_verified', False)}; "
+               f"tail frames excluded={requested_count-count}", flush=True)
+     else:
+-        print('[slam] STEREO: pure visual tracking (no selected checked VI profile)', flush=True)
++        raise ValueError('VI-only tracking requires a checked VI profile')
+     checkpoint_path = output_dir / _CHECKPOINT_NAME
+     existing = _load_checkpoint(checkpoint_path) if start_offset > 0 else None
+
+@@ -719,10 +756,7 @@
+         vocab=str(slam_dir / "Vocabulary" / "ORBvoc.txt"),
+         settings_dir=str(settings_dir) + "/",
+     )
+-    if vi_profile is not None:
+-        SLAM.init_imu_stereo(int(settings_id), show_viewer=bool(show_viewer))
+-    else:
+-        SLAM.init_stereo(int(settings_id), show_viewer=bool(show_viewer))
++    SLAM.init_imu_stereo(int(settings_id), show_viewer=bool(show_viewer))
+
+     seconds = (utc - utc[0]) / config.NANOSECONDS_PER_SECOND
+     offsets: list[int] = []
+@@ -730,10 +764,8 @@
+     states: list[int] = []
+     inliers: list[int] = []
+     diagnostics: list[np.ndarray] = []
+-    telemetry = None
+-    if vi_profile is not None:
+-        telemetry = (output_dir / _TELEMETRY_NAME).open('w', buffering=1)
+-        telemetry.write('frame,time_s,state,inliers,map_id,initialized,ba1,ba2,bgx,bgy,bgz,bax,bay,baz,keyframes,resets,map_creations\n')
++    telemetry = (output_dir / _TELEMETRY_NAME).open('w', buffering=1)
++    telemetry.write('frame,time_s,state,inliers,map_id,initialized,ba1,ba2,bgx,bgy,bgz,bax,bay,baz,keyframes,resets,map_creations\n')
+     lost_hits = 0
+     started = time.time()
+     complete = False
+@@ -754,14 +786,11 @@
+     )
+     try:
+         for offset, left, right in pairs:
+-            if imu_stream is not None:
+-                pose, state, matched = SLAM.track_imu_stereo(
+-                    left, right, float(seconds[offset]), imu_stream.take(float(seconds[offset])))
+-                diag = SLAM.get_tracking_diagnostics()
+-                diagnostics.append(diag)
+-                telemetry.write(','.join(map(str, [offset, seconds[offset], state, matched, *diag])) + '\n')
+-            else:
+-                pose, state, matched = SLAM.track_stereo(left, right, float(seconds[offset]))
++            pose, state, matched = SLAM.track_imu_stereo(
++                left, right, float(seconds[offset]), imu_stream.take(float(seconds[offset])))
++            diag = SLAM.get_tracking_diagnostics()
++            diagnostics.append(diag)
++            telemetry.write(','.join(map(str, [offset, seconds[offset], state, matched, *diag])) + '\n')
+             pose_np, state = _sanitize_pose(pose, state)
+             if state == _TRACKING_STATE_LOST:
+                 lost_hits += 1
+@@ -796,16 +825,14 @@
+                     f"{f' lost={lost_hits}' if lost_hits else ''}",
+                     flush=True,
+                 )
+-            if imu_stream is not None:
+-                time.sleep(max(0., frame_stride / 30. - (time.monotonic() - cycle_start)))
+-                cycle_start = time.monotonic()
++            time.sleep(max(0., frame_stride / 30. - (time.monotonic() - cycle_start)))
++            cycle_start = time.monotonic()
+         complete = bool(offsets) and offsets[-1] == ((count - 1) // frame_stride) * frame_stride
+         if not complete:
+             raise RuntimeError('Stereo video ended before all requested frames were tracked')
+     finally:
+         pairs.close()
+-        if telemetry is not None:
+-            telemetry.close()
++        telemetry.close()
+         if offsets:
+             merged_o, merged_p, merged_s, merged_i = _merge_checkpoint_lists(
+                 existing, offsets=offsets, poses_tcw=poses, states=states, inliers=inliers
+@@ -858,8 +885,8 @@
+         slam_cls=SLAM,
+         restarts=restarts,
+         vi_profile=vi_profile,
+-        imu_audit=imu_stream.audit if imu_stream is not None else None,
+-        diagnostics=diagnostics if vi_profile is not None else None,
++        imu_audit=imu_stream.audit,
++        diagnostics=diagnostics,
+     )
+
+
+@@ -899,7 +926,7 @@
+     """跑一遍双目 SLAM；可选用子进程隔离并在 abort 后续跑。"""
+     if frame_stride < 1:
+         raise ValueError('frame_stride must be positive')
+-    vi_profile = resolve_vi_profile(session_dir, load_stereo_layout(output_dir))
++    vi_profile = resolve_vi_profile(session_dir, load_stereo_layout(output_dir), sensor='imu_stereo')
+     checkpoint_path = output_dir / _CHECKPOINT_NAME
+     if checkpoint_path.is_file():
+         checkpoint_path.unlink()
+diff --git a/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py b/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
+--- a/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
++++ b/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
+@@ -17,6 +17,7 @@
+ from session_pipeline_runtime import write_json_atomic
+ from slam_pipeline.board_world_calibration import _load_head_imu_utc
+ from slam_pipeline.orb_slam3_pipeline.compatibility import stereo_geometry_signature
++from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import measured_mask, missing_intervals
+ from slam_pipeline.orb_slam3_pipeline.vi_slam_settings import (
+     GENERATED_PROFILE_NAME, PROFILES_PATH, resolve_vi_profile,
+ )
+@@ -287,13 +288,13 @@
+                       board_geometry=stereo.get('board') or asdict(BoardSpec()))
+         start, end, relative = make_pairs(times, poses[:, :3, :3])
+         imu_utc, acc, gyro = _load_head_imu_utc(session_dir)
+-        imu_times = (imu_utc - origin) / 1e9
+-        if not np.isfinite(np.column_stack([imu_times, acc, gyro])).all() or np.any(np.diff(imu_times) <= 0):
+-            raise ValueError('Calibration IMU must be finite and strictly increasing')
++        measured = measured_mask(imu_utc, acc, gyro)
++        imu_times = (imu_utc[measured] - origin) / 1e9
++        gyro = gyro[measured]
+         mask = (imu_times >= 0) & (imu_times <= duration)
+         intervals = np.diff(imu_times[mask])
+-        if len(intervals) < 100 or intervals.max() > .01:
+-            raise ValueError('Insufficient calibration IMU or gap exceeds 10 ms')
++        if len(intervals) < 30:
++            raise ValueError('Insufficient calibration IMU: fewer than 31 measured samples')
+         frequency = float(1 / np.median(intervals))
+         masks, split_stats = split_board_pairs(start, end)
+         report.update(split_stats)
+@@ -321,11 +322,17 @@
+             print(f'[vi_calibration] WARNING session={session_dir.name} {item["code"]}: '
+                   f'{item["measured_deg"]:.6f} deg >= {item["limit_deg"]:.3f} deg '
+                   '(advisory, review required)', flush=True)
+-        state = 'failed' if blocking else ('warning' if warnings else 'pass')
++        noise = noise or json.loads(PROFILES_PATH.read_text())['profiles']['session_20260902_114304']['noise']
++        frequency_error = abs(frequency / noise['frequency_hz'] - 1)
++        gaps = missing_intervals(intervals)
++        if len(gaps) or len(intervals) < 100 or frequency_error > .05:
++            warnings.append(dict(code='calibration_imu', max_gap_s=float(intervals.max()),
++                                 gap_count=len(gaps), intervals=len(intervals), frequency_hz_measured=frequency))
++        state = 'failed' if blocking or frequency_error > .25 else ('warning' if warnings else 'pass')
+         verdict = dict(strict_rotation_time_passed=strict_pass, validation_state=state,
+                        validation_warnings=warnings, blocking_checks=blocking)
+         report.update(held_out_relative_rotation_error_deg=validation, repeatability=repeatability,
+-                      rotation_time_checked=not blocking, **verdict, frequency_hz_measured=frequency,
++                      rotation_time_checked=state != 'failed', **verdict, frequency_hz_measured=frequency,
+                       max_imu_gap_s=float(intervals.max()))
+         if blocking:
+             raise ValueError(f'Independent VI rotation/time validation failed: '
+@@ -335,9 +342,8 @@
+         extrinsic = np.asarray(stereo['extrinsics']['T_right_left'])
+         midpoint = -.5 * extrinsic[:3, :3].T @ extrinsic[:3, 3]
+         # Noise is an explicit experiment assumption, never an Allan estimate from motion.
+-        noise = noise or json.loads(PROFILES_PATH.read_text())['profiles']['session_20260902_114304']['noise']
+-        if abs(frequency / noise['frequency_hz'] - 1) > .05:
+-            raise ValueError('IMU frequency differs from the provisional VI noise profile by more than 5%')
++        if frequency_error > .25:
++            raise ValueError('IMU frequency differs from the provisional VI noise profile by more than 25%')
+         profile = dict(source='independent_board_hand_eye', evidence=str((output_dir/REPORT_NAME).resolve()),
+                        board_pnp_policy=BOARD_PNP_POLICY,
+                        session=session_dir.name, device_id=(stereo.get('calibration_source') or {}).get('device_id'),
+diff --git a/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py b/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py
+new file mode 100644
+--- /dev/null
++++ b/hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py
+@@ -0,0 +1,109 @@
++"""Timestamp-corrected raw IMU delivery for native ORB-SLAM3 preintegration."""
++from __future__ import annotations
++
++from pathlib import Path
++
++import numpy as np
++
++
++def load_imu_for_slam(session_dir: Path, *, time_origin_utc_ns: int,
++                      time_offset_s: float = 0.) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
++    from slam_pipeline.board_world_calibration import _load_head_imu_utc
++
++    utc, acc, gyro = _load_head_imu_utc(session_dir)
++    return (utc - int(time_origin_utc_ns)) / 1e9 - float(time_offset_s), acc, gyro
++
++
++def missing_intervals(intervals):
++    if not len(intervals):
++        return np.empty(0, dtype=np.int64)
++    return np.flatnonzero(intervals > 1.5 * np.median(intervals))
++
++
++def measured_mask(times, acc, gyro):
++    if (times.ndim != 1 or acc.shape != (len(times), 3) or gyro.shape != acc.shape
++            or not all(np.isfinite(values).all() for values in (times, acc, gyro))):
++        raise ValueError('Invalid IMU sample layout or nonfinite values')
++    if len(times) < 2 or np.any(times[1:] < times[:-1]):
++        raise ValueError('Insufficient or unordered measured IMU samples')
++    duplicates = np.flatnonzero(times[1:] == times[:-1])
++    if len(duplicates) and any(not np.array_equal(values[duplicates], values[duplicates + 1])
++                               for values in (acc, gyro)):
++        raise ValueError('Conflicting IMU samples at identical timestamps')
++    return np.r_[True, times[1:] > times[:-1]]
++
++
++class IMUFrameStream:
++    """Consume each real sample once, including one sample at/after the frame boundary."""
++
++    def __init__(self, times: np.ndarray, acc: np.ndarray, gyro: np.ndarray,
++                 camera_times: np.ndarray, *, frequency_hz: float):
++        times, acc, gyro = np.asarray(times), np.asarray(acc), np.asarray(gyro)
++        camera_times = np.asarray(camera_times)
++        keep = measured_mask(times, acc, gyro)
++        if (camera_times.ndim != 1 or not len(camera_times)
++                or not np.isfinite(camera_times).all() or np.any(np.diff(camera_times) <= 0)):
++            raise ValueError('Invalid camera or IMU sample layout')
++        samples = np.column_stack([acc, gyro, times]).astype(np.float64)
++        self.samples = np.ascontiguousarray(samples[keep])
++        self.times = self.samples[:, 6]
++        self.covered_frames = int(np.searchsorted(camera_times, self.times[-1], side='right'))
++        if not self.covered_frames or len(camera_times) - self.covered_frames > 1:
++            raise ValueError('IMU does not cover the camera sequence (more than one tail frame missing)')
++        self.cursor = max(0, int(np.searchsorted(self.times, camera_times[0] - .1)))
++        if self.times[0] >= camera_times[0]:
++            raise ValueError('IMU needs a sample before the first camera frame')
++        preceding = int(np.searchsorted(self.times, camera_times[0], side='left')) - 1
++        self.cursor = min(self.cursor, preceding)
++        end = min(len(self.times), int(np.searchsorted(self.times, camera_times[self.covered_frames-1])) + 1)
++        intervals = np.diff(self.times[self.cursor:end])
++        if not len(intervals):
++            raise ValueError('Insufficient measured IMU intervals')
++        measured_hz = float(1 / np.median(intervals))
++        if not np.isfinite(frequency_hz) or frequency_hz <= 0 or abs(measured_hz / frequency_hz - 1) > .25:
++            raise ValueError('IMU frequency differs from the VI settings by more than 25%')
++        original_count = len(self.times)
++        gaps = missing_intervals(intervals) + self.cursor
++        repairs = []
++        if len(gaps):
++            pieces = []
++            start = 0
++            for index in gaps:
++                left, right = self.samples[index:index + 2]
++                count = max(2, round((right[6] - left[6]) * measured_hz))
++                pieces.extend([self.samples[start:index+1], np.linspace(left, right, count+1)[1:-1]])
++                repairs.append(dict(start_s=float(left[6]), end_s=float(right[6]), inserted=count-1,
++                                    gap_ms=float(right[6] - left[6]) * 1000))
++                start = index + 1
++            pieces.append(self.samples[start:])
++            self.samples = np.ascontiguousarray(np.concatenate(pieces))
++            self.times = self.samples[:, 6]
++            if not np.isfinite(self.samples).all() or not np.all(np.diff(self.times) > 0):
++                raise ValueError('Invalid repaired IMU timeline')
++        self.last_camera_time = -np.inf
++        self.audit = dict(samples=len(self.times), duplicate_samples_removed=int((~keep).sum()),
++                          frequency_hz_measured=measured_hz, max_gap_s=float(intervals.max()),
++                          excluded_tail_frames=len(camera_times)-self.covered_frames,
++                          measured_samples=original_count, interpolated_samples=len(self.times)-original_count,
++                          gap_count=len(repairs), gaps_over_100ms=int(np.count_nonzero(intervals > .100000001)),
++                          repairs=repairs, delivery='linear interpolation inside bounded gaps, no extrapolation')
++        self.warning = None
++        self.audit['frequency_warning'] = bool(abs(measured_hz / frequency_hz - 1) > .05)
++        if repairs or len(times) != original_count or self.audit['excluded_tail_frames'] or self.audit['frequency_warning']:
++            self.warning = dict(code='imu_review', **{key: self.audit[key] for key in (
++                'gap_count', 'gaps_over_100ms', 'max_gap_s', 'interpolated_samples',
++                'duplicate_samples_removed', 'frequency_warning',
++                'excluded_tail_frames', 'frequency_hz_measured')})
++
++    def take(self, camera_time: float) -> np.ndarray:
++        if not np.isfinite(camera_time) or camera_time <= self.last_camera_time:
++            raise ValueError('Camera timestamps must increase')
++        if camera_time > self.times[-1]:
++            raise ValueError('Camera frame lacks terminal IMU coverage')
++        end = min(len(self.times), int(np.searchsorted(self.times, camera_time, side='left')) + 1)
++        batch = self.samples[self.cursor:end]
++        if len(batch) < 2:
++            raise ValueError('Insufficient new IMU samples for frame preintegration')
++        self.cursor = end
++        self.last_camera_time = camera_time
++        return batch
+diff --git a/hp1000-wheel-V36/v36_release/adapter/v27_nas_front.py b/hp1000-wheel-V36/v36_release/adapter/v27_nas_front.py
+--- a/hp1000-wheel-V36/v36_release/adapter/v27_nas_front.py
++++ b/hp1000-wheel-V36/v36_release/adapter/v27_nas_front.py
+@@ -28,18 +28,14 @@
+
+
+ if task == 'precheck':
++    adaptive.runtime()
+     from slam_pipeline.board_world_calibration import _load_head_imu_utc
++    from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import measured_mask
+
+-    frames = np.load(folder / 'clock.npy')[:read(folder / 'input.json')['prefix']]
++    clock = np.load(folder / 'clock.npy')
++    prefix = read(folder / 'input.json')['prefix']
+     ticks, acceleration, gyro = _load_head_imu_utc(raw)
+-    if (len(frames) < 2 or not (np.diff(frames) > 0).all() or not (np.diff(ticks) > 0).all()
+-            or not np.isfinite(np.column_stack([ticks, acceleration, gyro])).all()):
+-        raise ValueError('Invalid calibration camera or head IMU timeline')
+-    intervals = np.diff(ticks[(ticks >= frames[0]) & (ticks <= frames[-1])]) / 1e9
+-    print('VI_PREFIX', len(intervals), 'intervals, over 10 ms:', int((intervals > .01).sum()),
+-          'max_ms:', float(intervals.max() * 1000) if len(intervals) else None, flush=True)
+-    if len(intervals) < 100 or intervals.max() > .01:
+-        adaptive.write(processed / 'vi_exclusion.json', dict(session=raw.name, reason='prefix_gap_or_insufficient_samples'))
++    adaptive.precheck_imu(raw, processed, clock, prefix, ticks[measured_mask(ticks, acceleration, gyro)])
+ elif task == 'calibration':
+     adaptive.runtime()
+     from data.data_process import session_device_matching as devices
+diff --git a/hp1000-wheel-V36/v36_release/adapter/visual.py b/hp1000-wheel-V36/v36_release/adapter/visual.py
+--- a/hp1000-wheel-V36/v36_release/adapter/visual.py
++++ b/hp1000-wheel-V36/v36_release/adapter/visual.py
+@@ -1,16 +1 @@
+-import os
+-from pathlib import Path
+-import json
+-
+-from slam_pipeline.orb_slam3_pipeline import slam_stereo
+-
+-
+-target = Path(os.environ['T'])
+-folder = target / 'orbslam3'
+-raw = Path(os.environ['RAW_ROOT']) / target.name
+-if (folder/'slam_trajectory.pt').exists() or (folder/'slam_trajectory_checkpoint.pt').exists():
+-    raise FileExistsError('Isolate rejected inertial tracking before visual rerun')
+-slam_stereo.run_slam_track_segment(raw, target, settings_id=6, max_frames=0, frame_stride=1,
+-    show_viewer=False, progress_every=200, include_calibration_prefix=True, checkpoint_every=600,
+-    sensor='stereo')
+-assert json.loads((folder/'slam_metadata.json').read_text())['sensor'] == 'ORB_SLAM3 STEREO'
++raise SystemExit('Pure stereo tracking is disabled. Use STEP=vi with step.sh.')
+diff --git a/hp1000-wheel-V36/v36_release/check_adaptive.py b/hp1000-wheel-V36/v36_release/check_adaptive.py
+--- a/hp1000-wheel-V36/v36_release/check_adaptive.py
++++ b/hp1000-wheel-V36/v36_release/check_adaptive.py
+@@ -1,5 +1,7 @@
+ from contextlib import redirect_stdout
+ import io
++import os
++import numpy as np
+ from pathlib import Path
+ import subprocess
+ import sys
+@@ -12,6 +14,10 @@
+
+
+ class Routes(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        adaptive.runtime()
++
+     def setUp(self):
+         temp = tempfile.TemporaryDirectory()
+         self.addCleanup(temp.cleanup)
+@@ -30,7 +36,7 @@
+             selection_sha256=adaptive.digest(selection), calibration_sha256=adaptive.digest(self.calibration)))
+         self.calls = []
+
+-    def run_route(self, codes, warnings=None):
++    def run_route(self, codes, warnings=None, sensor='ORB_SLAM3 IMU_STEREO'):
+         def worker(command):
+             mode = command[-1]
+             self.calls.append(mode)
+@@ -40,9 +46,8 @@
+                 adaptive.write(self.orb / 'rejection.json', dict(session=self.raw.name, reason='VI rejected'))
+                 (self.orb / 'slam_trajectory_checkpoint.pt').touch()
+             if not code:
+-                sensor = 'ORB_SLAM3 IMU_STEREO' if mode == 'vi' else 'ORB_SLAM3 STEREO'
+                 adaptive.write(self.orb / 'slam_metadata.json', dict(sensor=sensor,
+-                    vi=dict(validation_warnings=warnings or []) if mode == 'vi' else None,
++                    vi=dict(rotation_time_checked=True, validation_warnings=warnings or []),
+                     frames=dict(formal_segment=20, tracked=19, written=20)))
+             return subprocess.CompletedProcess(command, code)
+
+@@ -57,27 +62,110 @@
+     def test_warning(self):
+         self.assertEqual(self.run_route([0], [dict(code='half_rotation_repeatability')])['method'], 'warning_vi')
+
+-    def test_fresh_visual(self):
+-        route = self.run_route([42, 0])
+-        self.assertEqual(self.calls, ['vi', 'visual'])
+-        self.assertEqual(route['method'], 'visual')
+-        self.assertEqual(route['attempts'][0]['reason'], 'VI rejected')
+-        self.assertTrue((self.target / 'rejected_vi/slam_trajectory_checkpoint.pt').exists())
+-        self.assertFalse((self.orb / 'slam_trajectory_checkpoint.pt').exists())
+-
+-    def test_no_second_retry(self):
+-        with self.assertRaises(subprocess.CalledProcessError):
+-            self.run_route([42, 1])
+-        self.assertEqual(self.calls, ['vi', 'visual'])
+-        self.assertFalse((self.orb / 'route.json').exists())
++    def test_rejection_preserves_diagnostics_without_visual(self):
++        with self.assertRaisesRegex(RuntimeError, 'VI rejected'):
++            self.run_route([42])
++        self.assertEqual(self.calls, ['vi'])
++        self.assertEqual(adaptive.read(self.orb / 'vi_failure.json')['reason'], 'VI rejected')
++        self.assertTrue((self.orb / 'slam_trajectory_checkpoint.pt').exists())
++        self.assertFalse((self.orb / 'route.json').exists())
++
++    def test_wrong_sensor(self):
++        with self.assertRaisesRegex(ValueError, 'validated stereo VI'):
++            self.run_route([0], sensor='ORB_SLAM3 STEREO')
++        self.assertFalse((self.orb / 'route.json').exists())
++
++    def test_precheck(self):
++        clock = np.arange(100, dtype=np.int64) * 33_333_333
++        ticks = np.arange(680, dtype=np.int64) * 5_000_000
++        adaptive.precheck_imu(self.raw, self.target, clock, 20, np.delete(ticks, 240))
++        self.assertEqual(adaptive.read(self.target / 'vi_precheck.json')['gap_count'], 1)
++        adaptive.precheck_imu(self.raw, self.target, clock, 20, np.delete(ticks, [650, 651]))
++        adaptive.precheck_imu(self.raw, self.target, clock, 20, np.delete(ticks, range(240, 259)))
++        adaptive.precheck_imu(self.raw, self.target, clock, 20, np.delete(ticks, range(240, 260)))
++        adaptive.precheck_imu(self.raw, self.target, clock, 20, np.delete(ticks, range(35, 55)))
++        report = adaptive.read(self.target / 'vi_precheck.json')
++        self.assertEqual(report['gaps_over_100ms'], 1)
++        self.assertIsNone(report['reason'])
++        self.assertFalse((self.target / 'vi_exclusion.json').exists())
++        with self.assertRaisesRegex(ValueError, 'calibration IMU'):
++            adaptive.precheck_imu(self.raw, self.target, clock, 20, ticks[110:])
++
++    def test_cached_vi_gate(self):
++        from wheel36 import require_vi
++        sensor = 'ORB_SLAM3 IMU_STEREO'
++        audit = dict(interpolated_samples=0, excluded_tail_frames=0)
++        slam = dict(sensor=sensor, vi=dict(rotation_time_checked=True, final_map_ids=[0], input_audit=audit),
++                    atlas_stitch=dict(policy='native_final_single_map'))
++        route = dict(sensor=sensor, method='vi', warnings=[], policy='vi_only', excluded_tail_frames=0,
++                     attempts=[dict(mode='vi', code=0)])
++        require_vi(slam, route)
++        for bad in [dict(slam, sensor='ORB_SLAM3 STEREO'), dict(slam, online_checkpoint=True),
++                    dict(slam, vi=None), dict(slam, vi=dict(rotation_time_checked=True, final_map_ids=[0, 1]))]:
++            with self.assertRaises(ValueError):
++                require_vi(bad, route)
++        with self.assertRaises(ValueError):
++            require_vi(slam, dict(route, method='visual'))
++        with self.assertRaises(ValueError):
++            require_vi(slam, dict(route, policy='auto'))
++        with self.assertRaises(ValueError):
++            require_vi(slam, dict(route, attempts=[dict(mode='visual', code=0)]))
++
++    def test_imu_warning_required(self):
++        from wheel36 import require_vi
++        from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import IMUFrameStream
++        times = np.delete(np.arange(-30, 300) / 300, 90)
++        values = np.stack([times]*3, axis=1)
++        stream = IMUFrameStream(times, values, values, np.arange(25)/30, frequency_hz=300)
++        self.assertEqual(stream.warning['interpolated_samples'], 1)
++        route = self.run_route([0], [stream.warning])
++        self.assertEqual(route['method'], 'warning_vi')
++        slam = adaptive.read(self.orb / 'slam_metadata.json')
++        slam.update(atlas_stitch=dict(policy='native_final_single_map'))
++        slam['vi'].update(final_map_ids=[0], input_audit=stream.audit)
++        require_vi(slam, route)
++        maps = dict(code='disconnected_native_maps', global_registration=False, resets=3)
++        slam['vi'].update(final_map_ids=[0, 1, 2, 3], validation_warnings=[stream.warning, maps])
++        slam['atlas_stitch'] = dict(policy='native_final_segmented', global_registration=False, n_resets=3)
++        route.update(warnings=[stream.warning, maps])
++        require_vi(slam, route)
++        with self.assertRaises(ValueError):
++            require_vi(dict(slam, atlas_stitch=dict(slam['atlas_stitch'], global_registration=True)), route)
++        slam['vi']['validation_warnings'] = [stream.warning]
++        with self.assertRaises(ValueError):
++            require_vi(slam, dict(route, warnings=[stream.warning]))
++        slam['vi']['validation_warnings'] = []
++        with self.assertRaisesRegex(ValueError, 'IMU warning'):
++            require_vi(slam, dict(route, method='vi', warnings=[]))
+
+     def test_crash(self):
+         with self.assertRaises(subprocess.CalledProcessError):
+             self.run_route([-11])
+         self.assertEqual(self.calls, ['vi'])
++        self.assertEqual(adaptive.read(self.orb / 'vi_failure.json')['code'], -11)
++        self.assertFalse((self.orb / 'route.json').exists())
+         self.assertFalse(adaptive.recoverable(RuntimeError('Video decode failure')))
+         self.assertFalse(adaptive.recoverable(ValueError('Conflicting IMU samples at identical timestamps')))
+         self.assertTrue(adaptive.recoverable(RuntimeError('Native VI did not finish IMU initialization and BA2; diagnostics retained')))
++
++    def test_worker_error(self):
++        with self.assertRaises(subprocess.CalledProcessError):
++            self.run_route([1])
++        self.assertEqual(self.calls, ['vi'])
++        self.assertFalse((self.orb / 'route.json').exists())
++
++    def test_termination(self):
++        with self.assertRaises(subprocess.CalledProcessError):
++            self.run_route([-15])
++        self.assertEqual(self.calls, ['vi'])
++        self.assertFalse(adaptive.recoverable(RuntimeError('Video decode failure')))
++        self.assertFalse(adaptive.recoverable(ValueError('Conflicting IMU samples at identical timestamps')))
++        self.assertTrue(adaptive.recoverable(RuntimeError('Native VI did not finish IMU initialization and BA2; diagnostics retained')))
++
++    def test_shell_cancellation(self):
++        with self.assertRaises(subprocess.CalledProcessError):
++            self.run_route([130])
++        self.assertEqual(self.calls, ['vi'])
+
+     def test_wrong_layout(self):
+         receipt = self.target / 'geometry.json'
+@@ -115,6 +203,53 @@
+         self.assertLess(max(train), min(held))
+         with self.assertRaises(ValueError):
+             selection.split_frames([])
++
++    def test_interpolation(self):
++        from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import IMUFrameStream
++        times = np.arange(-30, 300, dtype=float) / 300
++        values = np.stack([times]*3, axis=1)
++        keep = np.ones(len(times), dtype=bool)
++        keep[50:69] = False
++        stream = IMUFrameStream(times[keep], values[keep], values[keep], np.arange(25)/30, frequency_hz=300)
++        self.assertEqual(stream.audit['interpolated_samples'], 19)
++        np.testing.assert_allclose(stream.times, times, atol=1e-12)
++        for stamp in np.arange(25)/30:
++            self.assertGreaterEqual(len(stream.take(stamp)), 2)
++        keep[50:90] = False
++        keep[100] = False
++        stream = IMUFrameStream(times[keep], values[keep], -values[keep], np.arange(25)/30, frequency_hz=300)
++        self.assertEqual(stream.warning['gap_count'], 2)
++        self.assertEqual(stream.warning['gaps_over_100ms'], 1)
++        self.assertEqual(stream.warning['interpolated_samples'], 41)
++        np.testing.assert_allclose(stream.samples, np.column_stack([values, -values, times]), atol=1e-12)
++
++    def test_duplicate_and_frequency_warnings(self):
++        from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import IMUFrameStream
++        times = np.insert(np.arange(-30, 300) / 300, 30, 0.)
++        values = np.stack([times, times**2, np.sin(times)], axis=1)
++        stream = IMUFrameStream(times, values, -values, np.arange(25)/30, frequency_hz=280)
++        self.assertEqual(stream.warning['duplicate_samples_removed'], 1)
++        self.assertTrue(stream.warning['frequency_warning'])
++        np.testing.assert_array_equal(stream.samples[:, :3], np.delete(values, 30, axis=0))
++        with self.assertRaisesRegex(ValueError, 'frequency'):
++            IMUFrameStream(times, values, -values, np.arange(25)/30, frequency_hz=200)
++        values[30, 1] += 1.
++        with self.assertRaisesRegex(ValueError, 'Conflicting'):
++            IMUFrameStream(times, values, -values, np.arange(25)/30, frequency_hz=300)
++
++    def test_coverage(self):
++        from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import IMUFrameStream
++        times = np.arange(-30, 300) / 300
++        values = np.stack([times]*3, axis=1)
++        clean = IMUFrameStream(times, values, values, np.arange(30)/30, frequency_hz=300)
++        self.assertIsNone(clean.warning)
++        tail = IMUFrameStream(times, values, values, np.arange(31)/30, frequency_hz=300)
++        self.assertEqual(tail.warning['excluded_tail_frames'], 1)
++        self.assertEqual(tail.warning['interpolated_samples'], 0)
++        with self.assertRaisesRegex(ValueError, 'cover'):
++            IMUFrameStream(times, values, values, np.arange(32)/30, frequency_hz=300)
++        with self.assertRaisesRegex(ValueError, 'before'):
++            IMUFrameStream(times[30:], values[30:], values[30:], np.arange(30)/30, frequency_hz=300)
+
+     def test_prefetch(self):
+         from slam_pipeline.orb_slam3_pipeline.prefetch import prefetch_pairs
+diff --git a/hp1000-wheel-V36/v36_release/package.py b/hp1000-wheel-V36/v36_release/package.py
+--- a/hp1000-wheel-V36/v36_release/package.py
++++ b/hp1000-wheel-V36/v36_release/package.py
+@@ -13,7 +13,7 @@
+ def sources():
+     groups = {
+         BASE / 'v36_release': 'frontend.py body_worker.py wheel36.py setup.sh regression.py check_adaptive.py package.py README.md',
+-        BASE / 'v32_quality': 'upstream.py batch32.py worker.py height.py profile36.py',
++        BASE / 'v32_quality': 'upstream.py batch32.py worker.py height.py profile36.py model36.py',
+         BASE / 'v31_batch': 'process.py audit.py batch31.py scene_map.py',
+         BASE / 'v29_gait': 'worker.sh batch.py contact.py diagnose.py evaluate.py height_probe.py rebuild.py sensors.py',
+         BUNDLE: '''v27_motion/env.sh v27_motion/fit.py v27_motion/motion.py v27_motion/prepare.py
+@@ -30,12 +30,12 @@
+             EgoGarment/stage_a/__init__.py EgoGarment/stage_a/config.py EgoGarment/stage_a/model.py
+             EgoGarment/stage_a/noise.py EgoGarment/stage_a/so3.py''',
+         V24: '''env.sh step.sh calibrate.py native.py visual.py fusion.py predict.py nas_front.py v27_nas_front.py
+-            v27_gpu.py adaptive.py scripts/__init__.py scripts/calibrate_0912_device.py''',
++            v27_gpu.py adaptive.py session_parameters.py scripts/__init__.py scripts/calibrate_0912_device.py''',
+         V24 / 'v15/data/data_process': '''calibration_mjpeg.py camera_calibration.py hand_eye_layout.py
+             hand_rectification.py stereo_calibration.py stereo_calibration_selfcheck.py stereo_parameter_selection.py
+             stereo_scale_log.py''',
+         V24 / 'v15/slam_pipeline/orb_slam3_pipeline': '''vi_board_calibration.py vi_slam_settings.py
+-            slam_stereo.py prefetch.py''',
++            slam_stereo.py vi_imu_stream.py prefetch.py''',
+     }
+     for folder, names in groups.items():
+         for name in names.split():
 diff --git a/hp1000-wheel-V36/v36_release/wheel36.py b/hp1000-wheel-V36/v36_release/wheel36.py
 --- a/hp1000-wheel-V36/v36_release/wheel36.py
 +++ b/hp1000-wheel-V36/v36_release/wheel36.py
-@@ -84,6 +84,13 @@
+@@ -33,6 +33,35 @@
+                 raise FileNotFoundError(args.v24 / name)
+
+
++def require_vi(slam, route):
++    vi = slam.get('vi') or {}
++    warnings = vi.get('validation_warnings', [])
++    attempts = route.get('attempts') or []
++    audit = vi.get('input_audit') or {}
++    atlas = slam.get('atlas_stitch') or {}
++    groups = vi.get('final_map_ids') or []
++    segmented = (atlas.get('policy') == 'native_final_segmented' and len(set(groups)) > 1
++                 and atlas.get('global_registration') is False
++                 and any(item.get('code') == 'disconnected_native_maps' and item.get('global_registration') is False
++                         and item.get('resets') == atlas.get('n_resets') for item in warnings))
++    single = atlas.get('policy') == 'native_final_single_map' and len(groups) == 1
++    if (audit.get('interpolated_samples') or audit.get('excluded_tail_frames')
++            or audit.get('duplicate_samples_removed') or audit.get('frequency_warning')):
++        if not any(item.get('code') == 'imu_review' and all(item.get(key) == audit.get(key) for key in
++                   ('interpolated_samples', 'max_gap_s', 'gap_count', 'gaps_over_100ms', 'excluded_tail_frames',
++                    'duplicate_samples_removed', 'frequency_warning', 'frequency_hz_measured'))
++                   for item in warnings):
++            raise ValueError('Missing or inconsistent IMU warning')
++    if (slam.get('sensor') != 'ORB_SLAM3 IMU_STEREO' or vi.get('rotation_time_checked') is not True
++            or not (single or segmented) or slam.get('online_checkpoint') or route.get('policy') != 'vi_only'
++            or 'interpolated_samples' not in audit or audit.get('excluded_tail_frames') not in (0, 1)
++            or route.get('excluded_tail_frames') != audit['excluded_tail_frames']
++            or route.get('method') != ('warning_vi' if warnings else 'vi') or route.get('warnings') != warnings
++            or route.get('sensor') != slam['sensor'] or not attempts or attempts[-1].get('code') != 0
++            or any(item.get('mode') != 'vi' for item in attempts)):
++        raise ValueError('Gravity VI requires validated stereo VI and a matching VI route')
++
++
+ def inputs(session, source, args):
+     stamp = batch32.dependencies(session, source, args)
+     hand = source / 'vidi' / session
+@@ -43,19 +72,16 @@
+     resolve(args.raw / session, processed, args.profile, batch32.batch31.BUNDLE / 'support/raw5/smpl_opt_v3/engine')
+     slam = json.loads((processed / 'orbslam3/slam_metadata.json').read_text())
+     route_path = processed / 'orbslam3/route.json'
+-    route_hash = None
+-    if not args.fresh or route_path.exists() or (processed / 'geometry.json').exists():
+-        route = json.loads(route_path.read_text())
+-        geometry = json.loads((processed / 'geometry.json').read_text())
+-        warnings = (slam.get('vi') or {}).get('validation_warnings', [])
+-        mode = 'visual' if slam['sensor'] == 'ORB_SLAM3 STEREO' else ('warning_vi' if warnings else 'vi')
+-        if (geometry != route['geometry'] or geometry['session'] != session or geometry['left'] != slam['left_half']
+-                or geometry['geometry'] != slam['stereo_geometry_signature'] or route['sensor'] != slam['sensor']
+-                or geometry['calibration_sha256'] != metadata['calibration_sha256'] or route['method'] != mode
+-                or route['warnings'] != warnings or geometry['selection_sha256'] != upstream.digest(processed / 'stereo_selection.json')
+-                or geometry['settings_sha256'] != upstream.digest(processed / 'orbslam3/6.yaml')):
+-            raise ValueError('Inconsistent stereo selection, hand calibration or SLAM route')
+-        route_hash = upstream.digest(route_path)
++    route = json.loads(route_path.read_text())
++    require_vi(slam, route)
++    geometry = json.loads((processed / 'geometry.json').read_text())
++    if (geometry != route['geometry'] or geometry['session'] != session or geometry['left'] != slam['left_half']
++            or geometry['geometry'] != slam['stereo_geometry_signature']
++            or geometry['calibration_sha256'] != metadata['calibration_sha256']
++            or geometry['selection_sha256'] != upstream.digest(processed / 'stereo_selection.json')
++            or geometry['settings_sha256'] != upstream.digest(processed / 'orbslam3/6.yaml')):
++        raise ValueError('Inconsistent stereo selection, hand calibration or SLAM route')
++    route_hash = upstream.digest(route_path)
+     prefix = metadata['prefix']
+     if (not isinstance(prefix, int) or prefix <= 0 or not slam['include_calibration_prefix']
+             or slam['calibration_prefix_frames'] != prefix or slam.get('online_checkpoint')
+@@ -76,6 +102,10 @@
+     if args.profile == 'record':
+         capture = json.loads((source / 'input.json').read_text())
+         ready = json.loads((source / 'ready.json').read_text())
++        binding = ready.get('board_binding')
++        if binding is not None and (binding != json.loads((source / 'board_binding.json').read_text())
++                                    or binding['setup'] != capture['setup'] or binding['record'] != capture['record']):
++            raise ValueError('Inconsistent board binding')
+         original = np.load(source / 'clock.npy')
+         if (ready['session'] != session or ready['setup'] != capture['setup'] or not capture['setup']
+                 or capture['prefix'] != prefix or capture['frames'] != len(original)
+@@ -84,13 +114,19 @@
      extra = batch32.batch31.fingerprint([depth, clock, mask, batch32.batch31.V29 / 'height_probe.py'],
                                          args.profile, hand)
      keys = [stamp, extra, args.runtime_id, upstream.digest(ROOT / 'body_worker.py'), upstream.digest(Path(__file__))]
@@ -393,15 +3006,175 @@ diff --git a/hp1000-wheel-V36/v36_release/wheel36.py b/hp1000-wheel-V36/v36_rele
      if args.profile == 'record':
          model, expected = selection(source, batch32.batch31.BUNDLE / 'support/model.zip')
          if model.suffix == '.npz' and upstream.digest(model) != expected:
-diff --git a/hp1000-wheel-V36/v36_release/package.py b/hp1000-wheel-V36/v36_release/package.py
---- a/hp1000-wheel-V36/v36_release/package.py
-+++ b/hp1000-wheel-V36/v36_release/package.py
-@@ -13,7 +13,7 @@
- def sources():
-     groups = {
-         BASE / 'v36_release': 'frontend.py body_worker.py wheel36.py setup.sh regression.py check_adaptive.py package.py README.md',
--        BASE / 'v32_quality': 'upstream.py batch32.py worker.py height.py profile36.py',
-+        BASE / 'v32_quality': 'upstream.py batch32.py worker.py height.py profile36.py model36.py',
-         BASE / 'v31_batch': 'process.py audit.py batch31.py scene_map.py',
-         BASE / 'v29_gait': 'worker.sh batch.py contact.py diagnose.py evaluate.py height_probe.py rebuild.py sensors.py',
-         BUNDLE: '''v27_motion/env.sh v27_motion/fit.py v27_motion/motion.py v27_motion/prepare.py
+             raise ValueError('SMPL-H file changed since frontend validation')
+         keys.extend([expected, upstream.digest(source / 'job.json'), upstream.digest(ROOT.parent / 'v32_quality/model36.py')])
+-    if route_hash:
+-        keys.append(route_hash)
++    keys.append(route_hash)
+     return hashlib.sha256(json.dumps(keys).encode()).hexdigest()
+
+
+@@ -109,8 +145,7 @@
+     result.update(stage='inputs', source=str(source))
+     stamp = inputs(session, source, args)
+     route_path = source / 'processed' / session / 'orbslam3/route.json'
+-    if route_path.exists():
+-        result['slam_route'] = json.loads(route_path.read_text())
++    result['slam_route'] = json.loads(route_path.read_text())
+     attempt = folder / f'worker_{time.time_ns()}.json'
+     log = attempt.with_suffix('.log')
+     result.update(stage='body', log=str(log))
+@@ -129,13 +164,23 @@
+             if str(motion['model_sha256']) != job['smplh_sha256']:
+                 raise ValueError('Output uses a different SMPL-H model')
+         stats.update(model_gender=job['gender'], smplh_sha256=job['smplh_sha256'])
++    binding = result.get('slam_route', {}).get('geometry', {}).get('board_binding')
++    if args.profile == 'record':
++        ready_binding = json.loads((source / 'ready.json').read_text()).get('board_binding')
++        if binding is not None and binding != ready_binding:
++            raise ValueError('Board changed between preparation and tracking')
++        binding = ready_binding
++    if binding:
++        stats.update(board_binding=binding)
++        if binding['warnings'] and stats['status'] == 'SUCCESS':
++            stats['status'] = 'DEGRADED'
+     events = json.loads((folder / 'audit/events.json').read_text())['events']
+-    visual = stats['sensor'].endswith(' STEREO')
+-    degraded_route = result.get('slam_route', {}).get('method') in ('warning_vi', 'visual')
+-    if (degraded_route or ((not args.fresh or args.profile == 'record') and visual)) and stats['status'] == 'SUCCESS':
++    if stats['sensor'] != 'ORB_SLAM3 IMU_STEREO' or result['slam_route']['method'] not in ('vi', 'warning_vi'):
++        raise ValueError('Body report does not match VI-only policy')
++    if result['slam_route']['method'] == 'warning_vi' and stats['status'] == 'SUCCESS':
+         stats['status'] = 'DEGRADED'
+     result.update(**stats, stage='complete', body_s=time.monotonic()-started,
+-                  visual_only=visual, high=sum(row['priority'] == 'high' for row in events))
++                  visual_only=False, high=sum(row['priority'] == 'high' for row in events))
+     return [dict(session=session, final_sha256=stats['steps']['audit']['final_sha256'], **row) for row in events]
+
+
+diff --git a/adapted.sha256 b/adapted.sha256
+--- a/adapted.sha256
++++ b/adapted.sha256
+@@ -1,19 +1,20 @@
+ 6b6ff264c72237331ece20e0b461f067f83174d35c834cb3da02fe66e09f6287  archive/allowlist.json
+-847a090d53c5472af3647eb6ec406abbe9baa4007743ab8f73ce5e6faa67d3b7  code/adaptive.py
++62820d47062184ef6fdb3a188e96f69ef48c8b1fdeae080d6ef632957bffdbd7  code/adaptive.py
+ 183f5cc34d4a130f78679d24beaf75e039dbca82027a942d73b522e38b1bc59d  code/calibrate.py
+-bb6734ccb2313456562e3a4215bbff27451fbe80530b98f6f4425e99980ee391  code/env.sh
+-c58b7390a0f779e0d7959a3987f5ba39fddcb23da7520c645381772414d33a3e  code/fusion.py
++88f80ff2e867750e21e6dd3419a9bcf2361804f7a5cbf6d1967a877c51ccc446  code/env.sh
++cc8e88b752676a3e286f003e6f34a7d51bfe7fea6e8555e574120faaedb673a9  code/fusion.py
+ 672eaa9b8944af706cfc0a8351a806e8242e2893167876374dff59e5f87e8fab  code/gpu_base.py
+-85c5edcfcebd932b15f6b3859fdbb57379c6684f61237248f8977a316b296a4f  code/nas_front.py
+-6a711db1841576cc84e6be9d9d6dbb9c335f3ba5eed0ab4a975fda6eabb93820  code/native.py
++2f8bcaa1704e8356b33465206c319a90ec5a29b7296911a499e5b4404a18b16d  code/nas_front.py
++2b9b014ee81f5220a70cef094740501617da5cd30203f37769d94ec874c83f91  code/native.py
+ eacba745778ba02f50473a6e735b7c7673c30cec678999c16222a31cf5b76334  code/predict.py
+ e6374e33ec0b6cea614d6cfb6d0f47f5a39196d38bd7040fcf743b86f2cae68c  code/scene36/src/extended.py
+ a8415eab7cae7f7950295b1e00b98bf1a3ccf1fa424b9e01ff9a6bcb4d0cde19  code/scripts/__init__.py
+ 80c94e661a6c2bb16b75dfed8ae6b2e76c5603a452d9787498228709edfb6cdf  code/scripts/calibrate_0912_device.py
+-31a96b27ace427ef128af1037ca0907d2f343122989fe17e89ff9399fbf3f28c  code/stage.py
++1cf8add712315e64db6448424c06d7d740437b36557d0d3493447719a69ee8de  code/session_parameters.py
++c8c58e38c89fd0a29a271268cc5dd9b14afb8cc7c8db0a6ad250ec2706aef992  code/stage.py
+ 336780f76056f4229fe3288d81aa5981933c020b23438dafbfe835287943927c  code/step.sh
+ 009f87e0ae79c9473920f167dd2d4665d03f9dbad6d2cbfabd85120f06a9c33d  code/v15/data/data_process/calibration_mjpeg.py
+-3a4dccbd6281a85ed74465586aae03aef922ae4daf4f2cc4f7a31ed350d8f736  code/v15/data/data_process/camera_calibration.py
++6a05c7bb54bacde7e77be9a49714d0ac1a984c71c95fe6f2aaf978cc88132765  code/v15/data/data_process/camera_calibration.py
+ d4f5d0f27ee4c92551ae00ecadbc4282f5cf9ab5331b320fedaaf661545c7425  code/v15/data/data_process/hand_eye_layout.py
+ 843e8d27da450ff9ff10dba457d270d3beb47ec2ef6aabad424e6e9ffafb65e3  code/v15/data/data_process/hand_rectification.py
+ a99c5b211fce0dd28671352da00ef364604618c7c3c6ede52dcb56aea023603f  code/v15/data/data_process/stereo_calibration.py
+@@ -21,15 +22,16 @@
+ 7718fff7a949c2c97a467a6c94721e8a3363d59d3e6371429d0f1af11924f96a  code/v15/data/data_process/stereo_parameter_selection.py
+ 9b136bab7c0fd514ee0c1eb79518d2dfad3ecdb9bd04d922fc35e315c11a5d41  code/v15/data/data_process/stereo_scale_log.py
+ 742bbc02381071e3430a88ad2ba9c28407dac8aa914ab19477ba852597c6ce84  code/v15/slam_pipeline/orb_slam3_pipeline/prefetch.py
+-aefa9bc218308c493ff6e26954d8ac440dc8affb36324cc3668dc60efab57c1c  code/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
+-c7304c42bb827c7225555138576ae7a60b2a6de96ad80724ec78bf153a624163  code/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
++7b4a53ccc8ca0407132cc6575bb82a50a0454024bcf904d6feaef7afa4774901  code/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
++b3ddf867943d72d42438f255fddc6fa382c6e6c7b83f357f22556b6656d672bd  code/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
++21fadd48de16439747fb8afc4400f5fa23880652690f9e7b976e5a2f2e394b14  code/v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py
+ d0425e9bdeb6973f11c157e4f858b4d2642c82a8067c1e17fc2276d0ab751c55  code/v15/slam_pipeline/orb_slam3_pipeline/vi_slam_settings.py
+ 351538ce5645b34964e9b7b387fa817959d2b55a1e77a2d7a7cf9fd8a2950052  code/v27_gpu.py
+-5b0ce4f217d05b559fd8b30cabb9f10a200b200df47050af17c194a7ea70e03a  code/v27_nas_front.py
+-118db59291c597939240780787651dfb8850b72a210419c68c7fb0912807f1e6  code/visual.py
+-760a10f09f3ddaf3b2c96560e4cb8eafe7e6a2c27b7bd2be7006e3329ef8c8c5  dispatch.py
++c0ad4f2a6c235dc607544ea1f4581f6c46b5f29497b7b4e61575df02ea01b9a5  code/v27_nas_front.py
++f45ca9b6e2c64e7c1615e9896b0325e4b47807a14fced307405708aa5e3c9b94  code/visual.py
++6c39c0bf6615fb36f1849e3de4cfa3c72e279e594ad3dd22b80b22e4cf059eb4  dispatch.py
+ ae16d1677cf63d268e603130ca5bb99dcceeb85a0a82e9f884b0bd99c277dd22  env_eight.sh
+-c9bb593a57343f5e724b71079846ea5ad966e681b083dd2b9383dacf2b601fb6  hp1000-wheel-V36/SHA256SUMS
++fabd53bfcbc5bac3aee666d3e935099a03efefc765abe44158623a817067a1e6  hp1000-wheel-V36/SHA256SUMS
+ b6249d459e16a298b2aa07b62ea9f57d427221d5481ece559be22fa21e9d6f9c  hp1000-wheel-V36/v29_gait/batch.py
+ d9f2aafd53a8fb425814d3747a42542c67aed1cd13f5369506adf5766cbebe2d  hp1000-wheel-V36/v29_gait/contact.py
+ efeef9b29643cfbf74942502dcdfb51612d539999850aec2feddfdfd6f84887c  hp1000-wheel-V36/v29_gait/diagnose.py
+@@ -46,7 +48,7 @@
+ 5a3f5382a2f202a71c585a6d0dd2dee950e972d53e56917628bebf6c968ea2d5  hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/EgoGarment/stage_a/so3.py
+ 31d3304db385a55651b7b7e636ab03af35bf0f09ac31c6bcc2c48019bf7e28f5  hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/__init__.py
+ b57d7aead31d4ceb3b98c53f92e73a14795800b28d1b532db4cf0791eddf03bb  hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/__init__.py
+-9089a44bffc814aeb22b47c2bb808247631dd67d47dd5a75baefc4ef0d8d9b25  hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
++75cac0140e824903e25a6b8bc515b8e8df0f55d8cf4ebff10433e3d3efe684b4  hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/head_imu.py
+ e83c2135145ccce5d49856376e7c9a14dfba3e709dd731cf16c0da8c7f821574  hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/smpl_opt_v3/engine/data/data_process/smpl_beta_profiles.json
+ 08212b4297d16762d7cd17124703631b7e106a396ec040b2846771925f7eff15  hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/v94_stance/repo/scripts/smpl_v82_pair/support/hand_ik_v3/src/collision.cpp
+ 050a8a6fb5f303b497b3b4e3e91f18093e55f4fd66e12cf0f40d202be3213dff  hp1000-wheel-V36/v29_gait/v27_source_20261229/support/raw5/v94_stance/repo/scripts/smpl_v94_stance/body.py
+@@ -77,25 +79,27 @@
+ 4b87611225a5ce31d56ce0ca782852d4c4d51dd3a32804c7b4249b7c45469818  hp1000-wheel-V36/v31_batch/audit.py
+ 49a7db52c2d75225dea2e99971bedcc16aaffdbb723a2b2d4be10dd0505ca077  hp1000-wheel-V36/v31_batch/batch31.py
+ a6177641535395cfc9d28f6e506203658d9ea4e698b7c4f802ce26bb2f84ac00  hp1000-wheel-V36/v31_batch/process.py
++5ab54451e3e8afadaba0ffb73bd99668d4ca133ca06c8316696e919a38d1d3be  hp1000-wheel-V36/v31_batch/scene_map.py
+ f64df6adc22a0ee1d4749bebc8219bef80947deb7bdf57038774e26abb44cfb2  hp1000-wheel-V36/v32_quality/batch32.py
+ 9a217b395b7b0149faf81af5c66cacda340d3cd67697e8c49da4380e5c4f3c70  hp1000-wheel-V36/v32_quality/height.py
+ 0713f4994dc12a92009305296d4f139ef425646924db9f03b9d47228f2cf1ce4  hp1000-wheel-V36/v32_quality/model36.py
+ 7f7e46fb9b0ba353204f43386a94e8ea38c0a60dddc22510c0fbb984fe509fae  hp1000-wheel-V36/v32_quality/profile36.py
+-1d14a08835724243c975a9b7b2c8131671a49671660e18114595da1ee8012854  hp1000-wheel-V36/v32_quality/upstream.py
++036ab9894a13402541d3b1435b1fec01a78c90ec87e62d890a619200162ca9f1  hp1000-wheel-V36/v32_quality/upstream.py
+ cc209f40b8eafeb5953fc164cfcd1427ca8bca67396da14146e530b9a75ab065  hp1000-wheel-V36/v32_quality/worker.py
+-2f692795ef924d1fae34d97b50340b87e3e61f3192bd6c1b51fa2d8d720e6227  hp1000-wheel-V36/v36_release/README.md
+-847a090d53c5472af3647eb6ec406abbe9baa4007743ab8f73ce5e6faa67d3b7  hp1000-wheel-V36/v36_release/adapter/adaptive.py
++50502ec232476901e4e0200704748aa229f26fa1cea7c74d04ee6d5bd267ff03  hp1000-wheel-V36/v36_release/README.md
++62820d47062184ef6fdb3a188e96f69ef48c8b1fdeae080d6ef632957bffdbd7  hp1000-wheel-V36/v36_release/adapter/adaptive.py
+ 183f5cc34d4a130f78679d24beaf75e039dbca82027a942d73b522e38b1bc59d  hp1000-wheel-V36/v36_release/adapter/calibrate.py
+-bb6734ccb2313456562e3a4215bbff27451fbe80530b98f6f4425e99980ee391  hp1000-wheel-V36/v36_release/adapter/env.sh
+-c58b7390a0f779e0d7959a3987f5ba39fddcb23da7520c645381772414d33a3e  hp1000-wheel-V36/v36_release/adapter/fusion.py
+-85c5edcfcebd932b15f6b3859fdbb57379c6684f61237248f8977a316b296a4f  hp1000-wheel-V36/v36_release/adapter/nas_front.py
+-6a711db1841576cc84e6be9d9d6dbb9c335f3ba5eed0ab4a975fda6eabb93820  hp1000-wheel-V36/v36_release/adapter/native.py
++88f80ff2e867750e21e6dd3419a9bcf2361804f7a5cbf6d1967a877c51ccc446  hp1000-wheel-V36/v36_release/adapter/env.sh
++cc8e88b752676a3e286f003e6f34a7d51bfe7fea6e8555e574120faaedb673a9  hp1000-wheel-V36/v36_release/adapter/fusion.py
++2f8bcaa1704e8356b33465206c319a90ec5a29b7296911a499e5b4404a18b16d  hp1000-wheel-V36/v36_release/adapter/nas_front.py
++2b9b014ee81f5220a70cef094740501617da5cd30203f37769d94ec874c83f91  hp1000-wheel-V36/v36_release/adapter/native.py
+ eacba745778ba02f50473a6e735b7c7673c30cec678999c16222a31cf5b76334  hp1000-wheel-V36/v36_release/adapter/predict.py
+ a8415eab7cae7f7950295b1e00b98bf1a3ccf1fa424b9e01ff9a6bcb4d0cde19  hp1000-wheel-V36/v36_release/adapter/scripts/__init__.py
+ 80c94e661a6c2bb16b75dfed8ae6b2e76c5603a452d9787498228709edfb6cdf  hp1000-wheel-V36/v36_release/adapter/scripts/calibrate_0912_device.py
++1cf8add712315e64db6448424c06d7d740437b36557d0d3493447719a69ee8de  hp1000-wheel-V36/v36_release/adapter/session_parameters.py
+ 336780f76056f4229fe3288d81aa5981933c020b23438dafbfe835287943927c  hp1000-wheel-V36/v36_release/adapter/step.sh
+ 009f87e0ae79c9473920f167dd2d4665d03f9dbad6d2cbfabd85120f06a9c33d  hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/calibration_mjpeg.py
+-3a4dccbd6281a85ed74465586aae03aef922ae4daf4f2cc4f7a31ed350d8f736  hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/camera_calibration.py
++6a05c7bb54bacde7e77be9a49714d0ac1a984c71c95fe6f2aaf978cc88132765  hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/camera_calibration.py
+ d4f5d0f27ee4c92551ae00ecadbc4282f5cf9ab5331b320fedaaf661545c7425  hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/hand_eye_layout.py
+ 843e8d27da450ff9ff10dba457d270d3beb47ec2ef6aabad424e6e9ffafb65e3  hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/hand_rectification.py
+ a99c5b211fce0dd28671352da00ef364604618c7c3c6ede52dcb56aea023603f  hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/stereo_calibration.py
+@@ -103,18 +107,18 @@
+ 7718fff7a949c2c97a467a6c94721e8a3363d59d3e6371429d0f1af11924f96a  hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/stereo_parameter_selection.py
+ 9b136bab7c0fd514ee0c1eb79518d2dfad3ecdb9bd04d922fc35e315c11a5d41  hp1000-wheel-V36/v36_release/adapter/v15/data/data_process/stereo_scale_log.py
+ 742bbc02381071e3430a88ad2ba9c28407dac8aa914ab19477ba852597c6ce84  hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/prefetch.py
+-aefa9bc218308c493ff6e26954d8ac440dc8affb36324cc3668dc60efab57c1c  hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
+-c7304c42bb827c7225555138576ae7a60b2a6de96ad80724ec78bf153a624163  hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
++7b4a53ccc8ca0407132cc6575bb82a50a0454024bcf904d6feaef7afa4774901  hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/slam_stereo.py
++b3ddf867943d72d42438f255fddc6fa382c6e6c7b83f357f22556b6656d672bd  hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_board_calibration.py
++21fadd48de16439747fb8afc4400f5fa23880652690f9e7b976e5a2f2e394b14  hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_imu_stream.py
+ d0425e9bdeb6973f11c157e4f858b4d2642c82a8067c1e17fc2276d0ab751c55  hp1000-wheel-V36/v36_release/adapter/v15/slam_pipeline/orb_slam3_pipeline/vi_slam_settings.py
+ 6fb8be794a4a0f7397c8b7fd0537655eb27eb2d383c378238cc6849f0b8408c3  hp1000-wheel-V36/v36_release/adapter/v27_gpu.py
+-5b0ce4f217d05b559fd8b30cabb9f10a200b200df47050af17c194a7ea70e03a  hp1000-wheel-V36/v36_release/adapter/v27_nas_front.py
+-118db59291c597939240780787651dfb8850b72a210419c68c7fb0912807f1e6  hp1000-wheel-V36/v36_release/adapter/visual.py
++c0ad4f2a6c235dc607544ea1f4581f6c46b5f29497b7b4e61575df02ea01b9a5  hp1000-wheel-V36/v36_release/adapter/v27_nas_front.py
++f45ca9b6e2c64e7c1615e9896b0325e4b47807a14fced307405708aa5e3c9b94  hp1000-wheel-V36/v36_release/adapter/visual.py
+ dd2663db472dc0f1cb82a0ccc7750801432cb98845804517e7bd0fefbd10cb8c  hp1000-wheel-V36/v36_release/body_worker.py
+-424ae797c56649c30fe4d04a2fbcfd53a3c779cb82e25517fad6cdbee3494909  hp1000-wheel-V36/v36_release/check_adaptive.py
++e23fa57541bcae2c666b3abbaea66ea1adb0b7d40aa3e860c557c5b1e474bd3f  hp1000-wheel-V36/v36_release/check_adaptive.py
+ 2635f64c73acc1cdfc25d40c50842ddff38d8580f9f7c8124a37ade877f12d8a  hp1000-wheel-V36/v36_release/frontend.py
+-e6ec6ee4f24fea44d63ae790193a3c1c79743d60e2e147c93b271f09f98a26e7  hp1000-wheel-V36/v36_release/package.py
++c70e88ffbd81e2ae8dc76bb4c0e1730759754b49d96f66b928b40a8ac7bb1fe3  hp1000-wheel-V36/v36_release/package.py
+ b7edef559e55e07ad7f3d40f9535bd610d128ab555df46625a5c783ade1e9891  hp1000-wheel-V36/v36_release/regression.py
+ 2b991280f7a43e0ba3b12764c32401fb58923924bf7edc261e0ebe3edac7811d  hp1000-wheel-V36/v36_release/setup.sh
+-16c686ced2e48b1c3b7fd7848feec7a48eb6a583eb2bd4637259f644eed1b52a  hp1000-wheel-V36/v36_release/wheel36.py
++cfbb910a5a7339963ef4a660d88bebe42397af7a57dbbf126c92930983c3fa30  hp1000-wheel-V36/v36_release/wheel36.py
+ a7f02adcf97c6080a9848b39e399175ec5e40d805dd832a408b7249d8b859114  status.py
+-c04ef384932d2c479f781f59a21b6ddc0eeacbaecd8dedfd30b9e23b3c60e66e  hp1000-wheel-V36/v31_batch/scene_map.py

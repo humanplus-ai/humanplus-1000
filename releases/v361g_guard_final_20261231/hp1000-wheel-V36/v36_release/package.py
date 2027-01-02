@@ -30,12 +30,12 @@ def sources():
             EgoGarment/stage_a/__init__.py EgoGarment/stage_a/config.py EgoGarment/stage_a/model.py
             EgoGarment/stage_a/noise.py EgoGarment/stage_a/so3.py''',
         V24: '''env.sh step.sh calibrate.py native.py visual.py fusion.py predict.py nas_front.py v27_nas_front.py
-            v27_gpu.py adaptive.py scripts/__init__.py scripts/calibrate_0912_device.py''',
+            v27_gpu.py adaptive.py session_parameters.py scripts/__init__.py scripts/calibrate_0912_device.py''',
         V24 / 'v15/data/data_process': '''calibration_mjpeg.py camera_calibration.py hand_eye_layout.py
             hand_rectification.py stereo_calibration.py stereo_calibration_selfcheck.py stereo_parameter_selection.py
             stereo_scale_log.py''',
         V24 / 'v15/slam_pipeline/orb_slam3_pipeline': '''vi_board_calibration.py vi_slam_settings.py
-            slam_stereo.py prefetch.py''',
+            slam_stereo.py vi_imu_stream.py prefetch.py''',
     }
     for folder, names in groups.items():
         for name in names.split():

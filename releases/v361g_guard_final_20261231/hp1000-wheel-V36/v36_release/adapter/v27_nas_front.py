@@ -28,18 +28,14 @@ def execute(name):
 
 
 if task == 'precheck':
+    adaptive.runtime()
     from slam_pipeline.board_world_calibration import _load_head_imu_utc
+    from slam_pipeline.orb_slam3_pipeline.vi_imu_stream import measured_mask
 
-    frames = np.load(folder / 'clock.npy')[:read(folder / 'input.json')['prefix']]
+    clock = np.load(folder / 'clock.npy')
+    prefix = read(folder / 'input.json')['prefix']
     ticks, acceleration, gyro = _load_head_imu_utc(raw)
-    if (len(frames) < 2 or not (np.diff(frames) > 0).all() or not (np.diff(ticks) > 0).all()
-            or not np.isfinite(np.column_stack([ticks, acceleration, gyro])).all()):
-        raise ValueError('Invalid calibration camera or head IMU timeline')
-    intervals = np.diff(ticks[(ticks >= frames[0]) & (ticks <= frames[-1])]) / 1e9
-    print('VI_PREFIX', len(intervals), 'intervals, over 10 ms:', int((intervals > .01).sum()),
-          'max_ms:', float(intervals.max() * 1000) if len(intervals) else None, flush=True)
-    if len(intervals) < 100 or intervals.max() > .01:
-        adaptive.write(processed / 'vi_exclusion.json', dict(session=raw.name, reason='prefix_gap_or_insufficient_samples'))
+    adaptive.precheck_imu(raw, processed, clock, prefix, ticks[measured_mask(ticks, acceleration, gyro)])
 elif task == 'calibration':
     adaptive.runtime()
     from data.data_process import session_device_matching as devices
